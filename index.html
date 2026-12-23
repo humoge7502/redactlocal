@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>RedactLocal — true PDF redaction, entirely in your browser</title>
+<meta name="description" content="Redact PDFs without uploading them. Text is deleted from the file, not covered with a black box. No server, no account, no upload." />
+<style>
+  :root{--bg:#0e1116;--panel:#161b22;--line:#242c38;--text:#e6edf3;--muted:#8b98a9;--accent:#3b82f6;--danger:#ef4444;--ok:#22c55e}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--text);font:15px/1.55 ui-sans-serif,-apple-system,"Segoe UI",Roboto,sans-serif}
+  header{border-bottom:1px solid var(--line);padding:18px 24px;display:flex;align-items:baseline;gap:14px;flex-wrap:wrap}
+  h1{font-size:17px;margin:0;letter-spacing:-.01em}
+  .tag{color:var(--muted);font-size:13px}
+  main{display:grid;grid-template-columns:380px 1fr;min-height:calc(100vh - 62px)}
+  aside{border-right:1px solid var(--line);padding:20px;overflow-y:auto;max-height:calc(100vh - 62px)}
+  .preview{padding:20px;overflow:auto;max-height:calc(100vh - 62px)}
+  .field{margin-bottom:18px}
+  label{display:block;font-size:12px;text-transform:uppercase;letter-spacing:.07em;color:var(--muted);margin-bottom:6px}
+  textarea,input[type=text]{width:100%;background:#0b0f14;color:var(--text);border:1px solid var(--line);border-radius:8px;padding:9px 11px;font:inherit;resize:vertical}
+  textarea:focus,input:focus{outline:none;border-color:var(--accent)}
+  .drop{border:1.5px dashed var(--line);border-radius:10px;padding:22px 14px;text-align:center;color:var(--muted);cursor:pointer;transition:.15s}
+  .drop:hover,.drop.over{border-color:var(--accent);color:var(--text);background:#131a24}
+  button{width:100%;padding:10px 14px;border-radius:8px;border:1px solid var(--line);background:var(--panel);color:var(--text);font:inherit;cursor:pointer;transition:.15s}
+  button:hover:not(:disabled){border-color:var(--accent)}
+  button.primary{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:600}
+  button.primary:hover:not(:disabled){background:#2f6fd0}
+  button:disabled{opacity:.45;cursor:not-allowed}
+  .status{font-size:13px;color:var(--muted);min-height:20px;margin-top:10px;white-space:pre-wrap}
+  .status.err{color:var(--danger)}
+  .status.ok{color:var(--ok)}
+  .fact{display:flex;gap:8px;align-items:flex-start;font-size:12.5px;color:var(--muted);margin-bottom:7px}
+  .fact b{color:var(--text);font-weight:600}
+  .dot{color:var(--ok);line-height:1.4}
+  .empty{color:var(--muted);text-align:center;padding:80px 20px}
+  .page{border:1px solid var(--line);border-radius:8px;padding:16px 18px;margin-bottom:16px;background:#0b0f14;font:13px/1.7 ui-monospace,SFMono-Regular,Menlo,monospace;white-space:pre-wrap;word-break:break-word}
+  .pagehead{font-size:11px;text-transform:uppercase;letter-spacing:.08em;color:var(--muted);margin-bottom:10px}
+  mark{background:rgba(239,68,68,.30);color:#fff;outline:1px solid var(--danger);border-radius:2px;padding:0 1px}
+  hr{border:0;border-top:1px solid var(--line);margin:20px 0}
+  .price{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px;margin-top:6px}
+  .price .amt{font-size:22px;font-weight:700;letter-spacing:-.02em}
+  .price .why{font-size:12.5px;color:var(--muted);margin-top:4px}
+  a.buy{display:block;text-align:center;text-decoration:none;margin-top:10px;background:var(--accent);color:#fff;font-weight:600;padding:10px;border-radius:8px}
+  a.buy.disabled{background:#2a3441;color:var(--muted);cursor:not-allowed}
+  @media(max-width:860px){main{grid-template-columns:1fr}aside{border-right:0;border-bottom:1px solid var(--line);max-height:none}}
+</style>
+</head>
+<body>
+<header>
+  <h1>RedactLocal</h1>
+  <span class="tag">True redaction. Your file never leaves this tab.</span>
+</header>
+
+<main>
+  <aside>
+    <div class="field">
+      <label>1 &middot; Open a PDF</label>
+      <div class="drop" id="drop" tabindex="0" role="button" aria-label="Choose a PDF file">
+        <input type="file" id="file" accept="application/pdf" hidden />
+        <span id="dropLabel">Choose a PDF or drop it here</span>
+      </div>
+    </div>
+
+    <div class="field">
+      <label>2 &middot; Text to remove</label>
+      <textarea id="terms" rows="4" placeholder="One term per line, e.g.&#10;jane.doe@example.com&#10;4111 1111 1111 1111"></textarea>
+      <div style="margin-top:8px"><button id="scan" disabled>Find matches</button></div>
+    </div>
+
+    <div class="field">
+      <label>3 &middot; Redact</label>
+      <button id="redact" class="primary" disabled>Redact and download</button>
+      <div class="status" id="status"></div>
+    </div>
+
+    <hr />
+
+    <div class="fact"><span class="dot">&#9679;</span><span><b>No upload.</b> There is no server. The file is read with the browser's file API and processed in memory.</span></div>
+    <div class="fact"><span class="dot">&#9679;</span><span><b>Text is deleted.</b> Matched glyphs are removed from the content stream and replaced with empty space of the same width.</span></div>
+    <div class="fact"><span class="dot">&#9679;</span><span><b>History is discarded.</b> The file is rewritten from scratch, not patched, so no earlier revision survives.</span></div>
+    <div class="fact"><span class="dot">&#9679;</span><span><b>Verifiable.</b> Open the output, select all, copy: the redacted string will not paste.</span></div>
+
+    <div class="price">
+      <div class="amt">$29 <span style="font-size:13px;font-weight:400;color:var(--muted)">one time</span></div>
+      <div class="why">This build is free to use. The paid edition adds batch processing across many files, saved term lists, and a written verification procedure for compliance records.</div>
+      <a class="buy disabled" id="buy" href="#" aria-disabled="true">Paid edition &mdash; checkout not yet live</a>
+    </div>
+  </aside>
+
+  <section class="preview" id="preview">
+    <div class="empty" id="empty">Open a PDF to inspect its text. Matching phrases are highlighted before anything is changed.</div>
+  </section>
+</main>
+
+<script type="module" src="./app.js"></script>
+</body>
+</html>

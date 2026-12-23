@@ -1,0 +1,101 @@
+<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8" /><title>Engine verification</title></head>
+<body>
+<pre id="out">running…</pre>
+<script type="module">
+import { buildSimplePDF } from '../src/pdf-builder.js';
+import { loadDocument, extractPlainText, findTermRegions, redactPDF } from '../src/pipeline.js';
+
+const results = { pass: 0, fail: 0, failures: [], log: [], done: false };
+window.__results = results;
+
+function check(name, cond, detail = '') {
+  if (cond) { results.pass++; results.log.push(`ok   ${name}`); }
+  else { results.fail++; results.failures.push(`${name}${detail ? ': ' + detail : ''}`); results.log.push(`FAIL ${name} ${detail}`); }
+}
+
+function makeDoc() {
+  const content = [
+    'BT /F1 12 Tf 72 700 Td (Invoice for Acme Corporation) Tj ET',
+    'BT /F1 12 Tf 72 680 Td (Contact: jane.doe@example.com) Tj ET',
+    'BT /F1 12 Tf 72 660 Td (Card on file: 4111 1111 1111 1111) Tj ET',
+    'BT /F1 12 Tf 72 640 Td (Amount due: 1250.00 USD) Tj ET',
+  ].join('\n');
+  return buildSimplePDF([content]).bytes;
+}
+
+function latin1(bytes) {
+  let s = '';
+  for (const b of bytes) s += String.fromCharCode(b);
+  return s;
+}
+
+try {
+  const original = makeDoc();
+  const doc = await loadDocument(original);
+  const pages = doc.getPages();
+  check('document parses', pages.length === 1, `pages=${pages.length}`);
+
+  const text = await extractPlainText(doc, pages[0]);
+  check('text is extractable', text.includes('Acme Corporation'), text.slice(0, 100));
+  check('email present', text.includes('jane.doe@example.com'));
+  check('card number present', text.includes('4111 1111 1111 1111'));
+
+  const regions = await findTermRegions(doc, pages[0], ['jane.doe@example.com']);
+  check('finds redaction region', regions.length > 0, `regions=${regions.length}`);
+  check('region has real extents', regions.every((r) => r.w > 1 && r.h > 1), JSON.stringify(regions[0]));
+
+  const result = await redactPDF(original, [{ pageIndex: 0, regions }]);
+  check('produces output bytes', result.bytes.length > 0, `${result.bytes.length} bytes`);
+  check('counts removed glyphs', result.removed > 0, `removed=${result.removed}`);
+
+  const outDoc = await loadDocument(result.bytes);
+  const outPages = outDoc.getPages();
+  check('output is re-parseable', outPages.length === 1, `pages=${outPages.length}`);
+
+  const outText = await extractPlainText(outDoc, outPages[0]);
+  check('redacted term is GONE', !outText.includes('jane.doe@example.com'), outText.slice(0, 160));
+  check('redacted local part is gone', !outText.includes('jane.doe'));
+  check('adjacent label survives', outText.includes('Contact:'), outText.slice(0, 160));
+  check('unrelated line survives (Acme)', outText.includes('Acme Corporation'));
+  check('unrelated line survives (card)', outText.includes('4111 1111 1111 1111'));
+  check('unrelated line survives (amount)', outText.includes('1250.00'));
+
+  const raw = latin1(result.bytes);
+  check('secret absent from raw bytes', !raw.includes('jane.doe@example.com'));
+  check('secret local part absent from raw bytes', !raw.includes('jane.doe'));
+
+  const noop = await redactPDF(original, []);
+  const noopDoc = await loadDocument(noop.bytes);
+  const noopText = await extractPlainText(noopDoc, noopDoc.getPages()[0]);
+  check('no-op preserves content', noopText.includes('jane.doe@example.com'));
+  check('no-op removes nothing', noop.removed === 0);
+
+  const twoPage = buildSimplePDF([
+    'BT /F1 12 Tf 72 700 Td (Page one secret AAAA) Tj ET',
+    'BT /F1 12 Tf 72 700 Td (Page two secret BBBB) Tj ET',
+  ]).bytes;
+  const twoDoc = await loadDocument(twoPage);
+  const twoPages = twoDoc.getPages();
+  check('two-page parses', twoPages.length === 2, `pages=${twoPages.length}`);
+  const p0 = await findTermRegions(twoDoc, twoPages[0], ['AAAA']);
+  const multi = await redactPDF(twoPage, [{ pageIndex: 0, regions: p0 }]);
+  const multiDoc = await loadDocument(multi.bytes);
+  const t0 = await extractPlainText(multiDoc, multiDoc.getPages()[0]);
+  const t1 = await extractPlainText(multiDoc, multiDoc.getPages()[1]);
+  check('page 0 redacted', !t0.includes('AAAA'), t0);
+  check('page 1 untouched', t1.includes('BBBB'), t1);
+
+  const ci = await findTermRegions(doc, pages[0], ['ACME CORPORATION']);
+  check('matching is case-insensitive', ci.length > 0, `regions=${ci.length}`);
+} catch (err) {
+  check('harness completed without throwing', false, err && err.message ? err.message : String(err));
+} finally {
+  results.done = true;
+  document.getElementById('out').textContent =
+    `${results.pass} passed, ${results.fail} failed\n\n` + results.log.join('\n');
+}
+</script>
+</body>
+</html>

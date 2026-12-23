@@ -1,0 +1,10 @@
+{
+  "name": "redact-local",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Client-side PDF redaction that deletes text instead of covering it.",
+  "scripts": {
+    "test": "node test/engine.test.mjs"
+  }
+}
