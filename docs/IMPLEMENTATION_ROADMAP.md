@@ -1,55 +1,141 @@
 # RedactLocal — Implementation Roadmap
 
-**Baseline:** `e2f984b` · **Status:** in progress · **Owner:** founding engineering organisation
+**Baseline:** `b95bdc3` · **Status:** in progress
 
-Work is ordered by security value. Each phase lists concrete deliverables and the exit test that proves it.
+Work is ordered by security value. Each phase states its deliverables, what
+actually exists, and the exit test that proves it. A phase is marked COMPLETE
+only when that exit test has been run and passed. Everything else says plainly
+what is missing — a phase is never marked complete because code exists.
 
 ---
 
 ## Phase 0 — Audit & architecture (COMPLETE)
-- [x] Full repository read, baseline test run (23/23), adversarial probes P1–P9
+- [x] Full repository read, baseline test run, adversarial probes P1–P9
 - [x] `docs/INITIAL_AUDIT.md`, `docs/THREAT_MODEL.md`, `docs/ARCHITECTURE.md`, this roadmap, `docs/KNOWN_LIMITATIONS.md`
-- [x] `docs/PROGRESS.md`, `docs/DECISIONS.md`, `docs/REMAINING_WORK.md`, `docs/RELEASE_READINESS.md` (living)
 
-## Phase 1 — Security foundation (engine)
-1. **Bounds & fail-closed** — `core/security.js` limits; lexer/filters/parser enforce them.
-2. **Parser correctness** — xref tables + xref streams, incremental chain last-wins, generation-aware refs, object streams (compressed), `/Encrypt` detection → explicit `EncryptedDocumentError`, page tree with inheritance and cycle guard.
-3. **Unicode & fonts** — `/ToUnicode` CMap parser, `/Encoding /Differences`, simple + Type0 font decoding, width tables, NFC normalisation, case-folding.
-4. **Glyph geometry** — correct matrix order (`Tm × CTM`), `Tz/Tc/Tw/Ts/Tr`, exact per-glyph quads in page space, clipping tracking, invisible-text detection, cross-stream glyph sequence.
-5. **Form XObject + annotation appearance streams** — recursive traversal with CTM, resources inheritance, cycle detection; searchable and redactable.
-6. **Redactor fix** — exact-advance deletion (no layout shift, spaces preserved), invisible-glyph removal, operator rewrite for `Tj/TJ/'/"`, per-stream rewriting.
-7. **Sanitiser** — metadata, XMP, annotations, forms/AcroForm/XFA, attachments, JS/actions, OCG layers, thumbnails, outlines, duplicates.
-8. **Image redaction** — image XObject decode (Flate/RunLength/ASCII), region pixel destruction with re-encode; DCT pass-through flagged `UNSUPPORTED` for pixel edits (with honest reason) unless decoded.
-9. **Verification subsystem** — independent re-read, decoded-stream scan, metadata/annotation/form/attachment/image checks, reachability, incremental-history check, structure check, optional pdfjs cross-check; statuses `VERIFIED|FAILED|INCOMPLETE|UNSUPPORTED`; report with no secret values.
+The four living documents this phase originally listed — `PROGRESS.md`,
+`DECISIONS.md`, `REMAINING_WORK.md`, `RELEASE_READINESS.md` — were never
+written. Their content is carried by this roadmap and `KNOWN_LIMITATIONS.md`.
+They are not listed as deliverables until there is a real need to split them out.
 
-**Exit test:** adversarial regression corpus (≥60 cases) passes; zero secrets in raw/decoded/text for every supported case; unsupported cases report `UNSUPPORTED`.
+## Phase 1 — Security foundation (engine) — COMPLETE
+1. **Bounds & fail-closed** — limits live in `src/limits.js` (not the originally
+   planned `core/security.js`); lexer, filters and parser enforce them.
+2. **Parser correctness** — xref tables and xref streams, incremental chain
+   last-wins, generation-aware refs, object streams, `/Encrypt` →
+   `EncryptedDocumentError`, page tree with inheritance and a cycle guard.
+3. **Unicode & fonts** — `/ToUnicode` CMap parser, `/Encoding /Differences`,
+   simple + Type0 decoding, width tables, NFC normalisation
+   (`src/text/fonts.js`), case-folding at match time.
+4. **Glyph geometry** — `Tm × CTM` order, `Tz/Tc/Tw/Ts/Tr`, per-glyph quads in
+   page space, clipping tracked via `W`/`W*` (`src/text/extractor.js:312`),
+   invisible-text detection, cross-stream glyph sequence.
+5. **Form XObject + annotation appearance streams** — recursive traversal with
+   CTM, inherited resources, cycle and depth limits; `/AP /N` appearance
+   streams are traversed too (`src/text/extractor.js:600`).
+6. **Redactor** — exact-advance deletion, no layout shift, invisible-glyph
+   removal, operator rewrite for `Tj/TJ/'/"`, per-stream rewriting.
+7. **Sanitiser** — metadata, XMP, annotations, AcroForm/XFA, attachments,
+   JS/actions, OCG layers, thumbnails, outlines, duplicate objects.
+8. **Image redaction** — image XObject decode (Flate/RunLength/ASCII), region
+   pixel destruction with re-encode and re-decode confirmation. DCT/JPX/CCITT/
+   JBIG2 report `UNSUPPORTED` for pixel edits, by name, with no overlay path.
+9. **Verification subsystem** — independent re-read, decoded-stream scan,
+   metadata/annotation/form/attachment/image checks, reachability,
+   incremental-history check, structure check, optional `pdfjs-dist`
+   cross-check; statuses `VERIFIED | FAILED | INCOMPLETE | UNSUPPORTED`; report
+   carries counts and hashes, never secret values.
 
-## Phase 2 — Testing
-- Permanent corpus builder `test/corpus/` (synthetic PDFs: fonts, encodings, compression, forms, annotations, attachments, metadata, incremental updates, encrypted, malformed, large, repeated, invisible, clipped, rotated, render modes, images, inline images).
-- Unit tests per module, integration tests, property-based tests (random layouts/terms → invariants), fuzz test (mutated bytes never crash unhandled / never claim VERIFIED), differential test vs `pdfjs-dist`, performance/resource tests.
-- `docs/SECURITY_TESTING.md`, `docs/SECURITY_TEST_RESULTS.md`.
+**Exit test:** the adversarial regression corpus passes and every supported case
+is clean under raw-byte, decoded-stream and extracted-text scan. Passed at
+**22 fixtures**, not the ≥60 originally scoped — the corpus is smaller than
+planned and that shortfall is tracked under Phase 2, not papered over.
 
-## Phase 3 — Product experience
-- New `index.html` + `web/` workspace: landing, upload, page nav, zoom, search, text/region selection, review panel, confirm, apply, verification panel, export PDF + report.
-- Accessibility (WCAG 2.2 AA targets), responsive, CSP, privacy disclosures.
+```
+22 fixture(s) held to the artefact invariants, 0 problem(s)
+```
 
-## Phase 4 — AI-assisted discovery
-- `discover/pii.js` rule engine (email, phone, card+Luhn, SSN, IBAN, DOB, IP, passport-like, custom), confidence, explanation, allow/deny lists.
-- `discover/ocr.js` pluggable provider; local adapter optional; consent-gated external providers; confidence + manual review.
-- Evaluation harness: precision/recall/F1/FP/FN/latency on labelled synthetic set.
+## Phase 2 — Testing (PARTIAL)
+- [x] Corpus builder — `test/helpers/fixtures.mjs` (22 synthetic fixtures:
+  fonts, encodings, compression, forms, annotations, attachments, metadata,
+  incremental updates, encrypted, malformed, repeated, invisible, clipped,
+  rotated, render modes, images, inline images).
+- [x] Unit, integration and contract tests — `test/engine.test.mjs` (23),
+  `test/security.test.mjs` + `test/full-pipeline.mjs` (corpus),
+  `test/cli.test.mjs` (40), `test/api.test.mjs` (63), `test/browser-test.html`.
+- [x] Differential test against `pdfjs-dist` (devDependency; CLI and API only).
+- [ ] Property-based tests (random layouts/terms → invariants).
+- [ ] Fuzz test (mutated bytes never crash unhandled; never claim `VERIFIED`).
+- [ ] Grow the corpus past 60 cases.
+- [ ] `docs/SECURITY_TESTING.md`, `docs/SECURITY_TEST_RESULTS.md` — not written.
 
-## Phase 5 — Enterprise backend
-- Modular monolith API with auth (API keys + sessions), RBAC, orgs, documents, jobs/queue, workers, audit, metering, rate limits, retention, health/metrics, OpenAPI, idempotency, pagination, error envelope.
+## Phase 3 — Product experience (NOT STARTED)
+- [ ] `web/` workspace: page navigation, zoom, text and region selection,
+      review panel, confirm, apply, verification panel, export PDF + report.
+- [ ] Accessibility (WCAG 2.2 AA), responsive layout, CSP, privacy disclosures.
 
-## Phase 6 — Developer platform
-- CLI, JS SDK, Python SDK, OpenAPI spec, deployment (Dockerfile, compose, self-hosted guide), examples, tests.
+The shipped page (`index.html` + `app.js`) is a single view: drop a file, type
+exact terms, redact, read the report. It has no zoom, no region selection, no
+case toggle and no regex input. Those exist in the CLI only.
 
-## Phase 7 — Commercialisation
-- `config/editions.mjs` entitlements, usage metering, Stripe test-mode adapter, pricing docs; no live payments.
+## Phase 4 — AI-assisted discovery (PARTIAL)
+- [x] Rule-based PII discovery — `server/pii.mjs` (`discoverPii`,
+      `DETECTOR_TYPES`, `maskValue`): checksum-validated card and IBAN
+      detection plus the common identifier types, with confidence and
+      explanation. Exposed at `POST /v1/discoveries`; API-side only, not in
+      the browser page.
+- [ ] OCR. No engine, no provider, no adapter. The OCR-layer verification check
+      therefore reports `INCOMPLETE`, never a pass.
+- [ ] Evaluation harness (precision/recall/F1 on a labelled synthetic set).
+- [ ] Allow/deny lists and custom detector configuration.
 
-## Phase 8 — Website & documentation
-- Public site pages (home, product, features, security, architecture, open source, docs, pricing, enterprise, API, contact, privacy, terms, security disclosure, changelog) — truthful, no fabricated claims.
-- README, quick-start, API reference, SDK guides, CLI docs, security model, contribution guide, code of conduct, licence inventory, changelog, release process.
+Originally scoped as `discover/pii.js` and `discover/ocr.js`; the rule engine
+landed in the API instead, and the OCR adapter does not exist at all.
 
-## Phase 9 — Reliability & release prep
-- Benchmarks (reproducible), resource limits tests, full regression, CI workflow, release/rollback instructions, compliance-readiness docs, commercial/business readiness docs, acquisition-readiness docs, final requirements matrix.
+## Phase 5 — Enterprise backend (PARTIAL)
+- [x] Multi-tenant API — orgs, API keys (scrypt), RBAC over
+      owner/admin/analyst/viewer, documents, durable job queue, hash-chained
+      audit log, monthly metering with the quota checked before work starts,
+      idempotency keys, paginated audit reads, health endpoint, error envelope.
+- [ ] Session authentication. API keys only.
+- [ ] Retention enforcement — `retentionDays` is an entitlement field no code reads.
+- [ ] Document deletion endpoint. `DELETE` exists for API keys only.
+- [ ] Metrics endpoint.
+- [ ] Per-job timeouts, per-IP rate limits, shared rate-limit counter.
+- [ ] OpenAPI specification and generated reference.
+- [ ] Durable storage beyond a single-node JSON file (see
+      `docs/KNOWN_LIMITATIONS.md` §16–17).
+
+## Phase 6 — Developer platform (PARTIAL)
+- [x] CLI — `bin/redactlocal.mjs`, `redact` / `verify` / `inspect`, flags for
+      terms, patterns, rectangles, case folding, JSON or text reports, exit codes.
+- [ ] JS SDK. [ ] Python SDK. [ ] OpenAPI spec.
+- [ ] Deployment: `Dockerfile`, `docker-compose.yml`, self-hosted guide — none exist.
+- [ ] Worked examples.
+
+## Phase 7 — Commercialisation (PARTIAL)
+- [x] `config/editions.mjs` entitlements (`community`, `enterprise`), metering,
+      and a billing seam — `createBilling` returns a null adapter whose money
+      methods throw `not_implemented`; live mode without an adapter refuses to start.
+- [ ] Billing adapter. None ships; `GET /v1/billing` says so.
+- [ ] Configurable pricing. The $29 session price is hardcoded in
+      `index.html:96` as a Stripe test link, while the API's list prices live in
+      `config/editions.mjs`. Those two sources must be reconciled before any
+      pricing claim is made in public.
+- [ ] Pricing documentation.
+
+## Phase 8 — Website & documentation (NOT STARTED)
+- [ ] Public site pages (home, product, security, architecture, docs, pricing,
+      enterprise, API, contact, privacy, terms, disclosure, changelog).
+- [ ] Contribution guide, code of conduct, licence inventory, changelog,
+      release process.
+- [ ] A `LICENSE` file. None exists; `package.json` declares no `license` field
+      and the only statement of terms is "MIT" in `README.md`. That claim needs
+      a real licence file before the repository is publicly redistributable.
+
+## Phase 9 — Reliability & release prep (NOT STARTED)
+- [ ] Reproducible benchmarks and resource-limit tests.
+- [ ] CI workflow. No `.github/workflows/` exists; the suite is run by hand.
+- [ ] Release and rollback instructions.
+- [ ] Compliance-readiness, commercial-readiness and acquisition-readiness docs.
+- [ ] Final requirements matrix (`| Requirement | Status | Evidence | Remaining work |`).

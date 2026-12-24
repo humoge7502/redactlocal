@@ -1,10 +1,10 @@
 # RedactLocal
 
-**True PDF redaction that runs entirely in your browser.** No server, no upload, no account.
+**PDF redaction that deletes the text instead of covering it.** The browser page runs entirely locally; the same engine also ships as a CLI and a multi-tenant HTTP API.
 
-Most "PDF redactors" draw a black rectangle over live text. The text is still there — select it, copy it, or run `pdftotext` and it falls out. RedactLocal deletes the glyphs from the content stream, then rewrites the document from scratch so no earlier revision of the file survives.
+Most "PDF redactors" draw a black rectangle over live text. The text is still there — select it, copy it, or run `pdftotext` and it falls out. RedactLocal rewrites the glyphs out of the content stream, then serialises a fresh single-revision file so no earlier version of the document survives.
 
-## Run it
+## Run the page
 
 Open `index.html` in a browser from this folder, or serve it:
 
@@ -12,29 +12,39 @@ Open `index.html` in a browser from this folder, or serve it:
 python -m http.server 8123 --directory .
 ```
 
-There is no build step and no dependencies. The whole engine is plain ES modules.
-
-Live copy: <https://cdn.jsdelivr.net/gh/humoge7502/redactlocal@master/index.html>
+There is no build step and no runtime dependency. The engine is plain ES modules.
 
 ## How it works
 
 | Stage | File | What it does |
 | --- | --- | --- |
-| Parse | `src/pdf-lexer.js`, `src/pdf-document.js` | Tokenizes objects, resolves the xref/trailer, expands object streams, walks the page tree with inherited attributes |
-| Decode | `src/pdf-filters.js` | FlateDecode (with PNG/TIFF predictors), ASCIIHex, ASCII85, LZW, RunLength |
-| Position | `src/glyph-extractor.js`, `src/text-state.js`, `src/fonts.js` | Runs the content-stream text state machine, computes each glyph's user-space rectangle from the text matrix × CTM and font widths |
-| Remove | `src/redactor.js` | Replaces matched glyphs with an equal-advance `[kerning] TJ`, so every downstream glyph keeps its position, and appends a filled rectangle at the same spot |
-| Rewrite | `src/pipeline.js`, `src/pdf-writer.js` | Serializes a fresh object graph, reachable from the catalog only — orphaned original content streams cannot be written out |
+| Parse | `src/core/lexer.js`, `src/core/document.js` | Tokenises objects, resolves xref tables and xref streams, expands object streams, walks the page tree with inherited attributes |
+| Decode | `src/core/filters.js` | FlateDecode with PNG/TIFF predictors, ASCIIHex, ASCII85, LZW, RunLength |
+| Position | `src/text/extractor.js`, `src/text/fonts.js`, `src/text/cmap.js` | Runs the content-stream text state machine over pages, Form XObjects and annotation appearance streams; computes each glyph's page-space quad from the text matrix × CTM and the font widths |
+| Remove | `src/redact/text-edit.js` | Rewrites the text-showing operator so each matched glyph becomes a numeric kern equal to its own advance inside one `TJ` array. Every later glyph keeps its position and nothing is painted over the original. |
+| Rewrite | `src/engine.js`, `src/core/writer.js` | Sanitises the object graph, sweeps reachability from the catalog only, and writes a fresh file with no `/Prev` and no `/Encrypt` |
+| Verify | `src/verify/verify.js`, `src/verify/report.js` | Re-reads the output through a separate path and runs the 14 checks, including raw-byte and decoded-stream scans |
 
-The last row is the part that matters. A redactor that patches the file in place leaves the original stream in the xref table; a byte scan finds the secret. The reachability sweep makes that impossible.
+The rewrite row is the part that matters. A redactor that patches the file in place leaves the original stream reachable from the xref table, and a byte scan finds the secret. The reachability sweep makes that impossible.
 
-## Verify the claim yourself
+The honest inverse: this build removes text and does not paint a box. A redacted line reads as whitespace of the same width. That is a deliberate choice, not an oversight, and `docs/KNOWN_LIMITATIONS.md` says so.
+
+## Verify it yourself
 
 ```bash
 npm test
 ```
 
-23 assertions, including two that scan the **raw output bytes** for the redacted string:
+The chain runs eight suites and prints its own totals. Current state:
+
+```
+23 passed, 0 failed                                      — engine
+22 fixture(s) held to the artefact invariants, 0 problem(s) — adversarial corpus
+40 passed, 0 failed                                      — CLI contract
+63 passed, 0 failed                                      — API contract
+```
+
+Included in the engine suite are the two assertions that scan the **raw output bytes**:
 
 ```
 ok   secret absent from raw bytes
@@ -43,17 +53,48 @@ ok   secret local part absent from raw bytes
 
 Or do it by hand: redact a term, open the downloaded PDF, select all, copy, paste into a text editor. The term will not appear.
 
+21 of the 22 corpus fixtures report `VERIFIED`. The remaining one, `image-xobject`, correctly reports `INCOMPLETE` because image-region and OCR-layer inspection could not be performed — the report says so rather than claiming a pass.
+
+## Command line
+
+The CLI runs the same engine, with no third-party packages:
+
+```bash
+node bin/redactlocal.mjs redact input.pdf --term "Jane Doe" --out clean.pdf --report report.txt
+node bin/redactlocal.mjs verify clean.pdf --term "Jane Doe"
+node bin/redactlocal.mjs inspect input.pdf
+```
+
+Exit codes: `0` VERIFIED, `1` FAILED, `2` UNSUPPORTED, `3` INCOMPLETE, `64` usage, `70` internal. **On `FAILED` it writes no output PDF** — only the report — because a file that still contains the value it was meant to remove is not a deliverable.
+
+Selections can be a literal (`--term`, or `--term-file` for a list), a regular expression (`--pattern`), or a rectangle in PDF points (`--rect page:x,y,w,h`). `--ignore-case` folds case. `--json` and `--report` choose the report format; `--no-pdfjs` skips the independent-parser cross-check and the report then records it as not performed.
+
+The page is narrower than the CLI: exact terms only, no regex, no region selection, no case toggle.
+
+## Enterprise API
+
+`server/` is a multi-tenant HTTP API over the same engine — scrypt-hashed API keys, RBAC over owner/admin/analyst/viewer, a durable job queue, a hash-chained audit log, monthly metering with the quota checked *before* work starts, idempotency keys, rule-based PII discovery with checksum validation, and entitlements resolved from `config/editions.mjs`.
+
+It is a pilot-grade service and says so. The store is a single JSON file, there is no encryption at rest, no retention sweep, no SSO, no document-deletion endpoint, and no billing adapter. The default edition is `community`, which is not entitled to the API at all, and the listener binds loopback.
+
 ## Limits
 
-- Text in scanned images is not text, so there is nothing to remove by search. This tool does not OCR.
-- Encrypted PDFs are rejected rather than guessed at.
-- Font subsetting is preserved; a redacted glyph is replaced by a space of the same advance width, not re-encoded.
+- Text inside scanned images is not text, so there is nothing to remove by search. This build does not OCR, and verification reports the OCR-layer check as `INCOMPLETE` rather than passing it.
+- Encrypted PDFs are rejected rather than guessed at. There is no password option.
+- JPEG, JPEG2000, CCITT and JBIG2 image regions cannot be edited by the dependency-free core. Those report `UNSUPPORTED` by name — never a fill and never a drawn rectangle.
+- Font subsetting is preserved; the glyph is deleted and replaced by its own advance in kerning, not re-encoded as a space.
 - Extremely malformed PDFs (broken xref, no trailer) fail with a clear error rather than producing a corrupt output file.
+
+The full verified list is in [`docs/KNOWN_LIMITATIONS.md`](docs/KNOWN_LIMITATIONS.md). Architecture is in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md), the adversary model in [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md), and what is and is not built in [`docs/IMPLEMENTATION_ROADMAP.md`](docs/IMPLEMENTATION_ROADMAP.md).
 
 ## Tests
 
-`test/engine.test.mjs` builds PDFs in memory (`src/pdf-builder.js`), redacts them, re-parses the output, and asserts on extracted text and raw bytes. `test/browser-test.html` runs the same suite in a browser.
+`test/engine.test.mjs` builds PDFs in memory (`src/pdf-builder.js`), redacts them, re-parses the output, and asserts on extracted text and raw bytes. `test/security.test.mjs` and `test/full-pipeline.mjs` run the 22-fixture adversarial corpus from `test/helpers/fixtures.mjs`. `test/cli.test.mjs` spawns the real binary. `test/api.test.mjs` starts a real server on a loopback port. `test/browser-test.html` runs the engine suite in a browser.
 
 ## Licence
 
 MIT.
+
+## A note on the repository's two engines
+
+`src/` currently contains two generations of the same modules: a flat set (`src/pdf-*.js`, `src/text-state.js`, `src/content-parser.js`, `src/glyph-extractor.js`, `src/redactor.js`) and a namespaced set (`src/core/`, `src/text/`, `src/redact/`, `src/verify/`). Both are real implementations, not re-export shims. The browser page, CLI and API all use the namespaced modules; the flat set is still imported by `src/pipeline.js`, `test/engine.test.mjs` and `server/runner.mjs`. `docs/ARCHITECTURE.md` maps who imports what and calls the split what it is: an unfinished migration.

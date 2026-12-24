@@ -1,152 +1,212 @@
-# RedactLocal — Target Architecture
+# RedactLocal — Architecture
 
-**Status:** living document · v0.2.0 · **Baseline:** `e2f984b`
+**Status:** living document · v0.2.0 · **Baseline:** `b95bdc3`
+
+This document describes what is implemented. Where a capability is designed but
+not built, it says so in those words and appears in `KNOWN_LIMITATIONS.md`.
+Nothing here presents a future module as though it existed today.
 
 ---
 
 ## 1. Design principles
 
 1. **Security and correctness first.** A feature that cannot be done safely ships as a documented partial capability, never a false claim.
-2. **Local-first core.** The engine is pure ES modules with no runtime dependency on a server or network. It runs in browsers, Node, and the CLI.
-3. **Reconstruct, don't patch.** Output is always rebuilt from an allow-listed content model.
+2. **Local-first core.** The engine is pure ES modules with no runtime dependency on a server or network. It runs in browsers, in Node, and under the CLI.
+3. **Reconstruct, don't patch.** Output is rebuilt from an allow-listed content model reachable from the catalog only.
 4. **Independent verification.** The verifier does not share the redactor's code path.
-5. **Fail closed.** Unknown structure → `UNSUPPORTED`, never silent pass.
-6. **Modular monolith for the API.** One deployable service with clearly separated modules; no premature microservices.
-7. **Zero-dependency engine; curated dependencies elsewhere.** Engine stays self-contained; server uses Node built-ins (`node:http`, `node:crypto`, `node:sqlite`) where they are sufficient, and mature libraries only where they measurably add safety.
+5. **Fail closed.** Unknown structure → `UNSUPPORTED`, never a silent pass.
+6. **Modular monolith for the API.** One deployable process with clearly separated modules; no premature microservices.
+7. **Zero runtime dependencies.** The engine, CLI and API use Node built-ins only. `pdfjs-dist` is a **devDependency** — an optional second parser used by the verification cross-check and by tests, never by the shipped product at runtime.
 
-## 2. Engine pipeline (core, dependency-free)
+## 2. Engine pipeline
 
 ```
-bytes ─► parse ─► analyse ─► discover ─► review plan ─► apply ─► reconstruct ─► verify ─► export
-          │          │           │           │             │          │             │
-          ▼          ▼           ▼           ▼             ▼          ▼             ▼
-     pdf-document  inventory  text/regex/  region       content    fresh       independent
-     xref+ObjStm   hidden     rules/PII    selection    rewrite    object      re-parse +
-     forms/annots  channels   OCR hooks    (per glyph)  + image    graph +     checks +
-                                                         pixel ops  sanitize    second parser
+bytes ─► parse ─► analyse ─► discover ─► apply ─► reconstruct ─► verify ─► export
+          │          │           │          │          │            │
+          ▼          ▼           ▼          ▼          ▼            ▼
+     core/document  inventory  text/regex  content   fresh graph  independent
+     xref+ObjStm    hidden     /rect       rewrite   + sanitise   re-parse +
+     forms/annots   channels   selection   + image   + reachable  checks +
+                                                         pixel ops    second parser
 ```
 
-### 2.1 Module layout
+### 2.1 Two generations of engine code, both live
+
+The engine was refactored into `src/core/`, `src/text/`, `src/redact/` and
+`src/verify/` **in place, without retiring the original modules**. This is a
+deliberate, unfinished migration and it needs stating plainly, because a reader
+who assumes one layout is the dead one will misjudge where the product's
+behaviour lives.
+
+The flat modules are **real implementations**, not re-export shims:
+
+| Module | Lines | Role |
+| --- | --- | --- |
+| `src/pdf-objects.js` | 82 | object model primitives |
+| `src/pdf-lexer.js` | 235 | tokenizer |
+| `src/pdf-filters.js` | 243 | stream filters |
+| `src/pdf-document.js` | 236 | xref, object streams, page tree |
+| `src/pdf-writer.js` | 82 | serializer |
+| `src/pdf-builder.js` | — | synthetic fixture builder (tests only) |
+| `src/fonts.js` | 96 | font metrics and widths |
+| `src/text-state.js` | 78 | text state machine |
+| `src/content-parser.js` | 94 | content tokenizer |
+| `src/glyph-extractor.js` | 219 | glyph quads in page space |
+| `src/redactor.js` | 282 | glyph deletion and operator rewrite |
+
+Who imports which:
+
+- **Legacy generation** — `src/pipeline.js` (the public orchestration API used by
+  the CLI's `inspect` path and by `server/runner.mjs` discovery) and
+  `test/engine.test.mjs` import the flat modules.
+- **Refactored generation** — `src/engine.js` (the redaction entry point behind
+  both CLI `redact` and the API), `app.js`, and the verification/corpus tests
+  import from `src/core/`, `src/text/`, `src/redact/`, `src/verify/`.
+- **Crossing the boundary** — `src/redact/text-edit.js` imports from
+  `src/text/fonts.js`; `src/text/extractor.js` imports from `src/text/fonts.js`.
+
+Both generations are exercised by the test chain on every run, so neither is
+currently dead code. Consolidating them into one is tracked work, not a claim
+that it is finished: until then, a change to PDF parsing may need to land in
+two places, and that is a real maintenance hazard rather than a stylistic note.
+
+### 2.2 Module reference (refactored generation)
 
 ```
 src/
-  core/            PDF primitives — no policy
-    objects.js         object model (PDFName/Ref/String/Dict/Stream, bytes helpers)
+  core/
+    objects.js         object model (PDFName/Ref/String/Dict/Stream, byte helpers)
     lexer.js           tokenizer with hard bounds (lengths, depth, nesting)
     filters.js         Flate/ASCIIHex/ASCII85/LZW/RunLength + predictors, bounded output
-    security.js        limits, guard errors, fail-closed helpers
     document.js        xref tables + xref streams, incremental chain (last-wins),
-                       object streams, encryption detection, page tree w/ inheritance,
-                       resource resolution, reachability
-    writer.js          deterministic serializer, xref table, info/catalog builders
-    builder.js         synthetic fixture builder (tests only)
+                       object streams, encryption detection → EncryptedDocumentError,
+                       page tree with inheritance and cycle guard, reachability
+    writer.js          deterministic serializer, classic xref, info/catalog builders
   text/
-    fonts.js           simple + Type0 fonts, /Widths, /W, /Encoding /Differences,
-                       /ToUnicode CMap parsing, Unicode normalisation
+    cmap.js            /ToUnicode CMap parsing
     content.js         content tokenizer + inline images (BI/ID/EI)
-    extractor.js       text state machine (Tm/Tlm/CTM, Tc/Tw/Tz/TL/Ts/Tr), glyph boxes
-                       in page space, text-run grouping, Form XObject recursion, clipping
+    extractor.js       text state machine (Tm/Tlm/CTM, Tc/Tw/Tz/TL/Ts/Tr),
+                       per-glyph page-space quads, Form XObject recursion, clipping
+    fonts.js           simple + Type0 fonts, /Widths, /W, /Encoding /Differences
+    glyphlist.js       standard-encoding glyph table
+    matrix.js          row-vector PDF matrix maths (mul, invert)
   redact/
-    regions.js         region model (page rect, source: text|image|manual), normalisation, merge
-    text-edit.js       operator rewriting: per-glyph deletion with exact advance preservation
-    images.js          image XObject decode (Flate, DCT pass-through), region pixel removal,
-                       re-encode; inline image handling
-    sanitize.js        metadata, XMP, annotations, forms, attachments, JS/actions, OCG,
-                       thumbnails, outlines, duplicates
-  discover/
-    search.js          exact/case-insensitive/whole-word/regex/multi-term/Unicode matching
-                       over extracted glyph sequence with cross-run & cross-line handling
-    pii.js             pattern detectors: email, phone, card (Luhn), SSN, IBAN, DOB, IP,
-                       passport-like, custom expressions; confidence + explanation
-    ocr.js             pluggable OCR provider interface; local tesseract.js adapter (optional),
-                       coordinate mapping, confidence, failure reporting
+    text-edit.js       operator rewriting: per-glyph deletion with exact-advance
+                       kerning; Tj/TJ/'/" rewritten per stream
+    images.js          image XObject decode (Flate/RunLength/ASCII), region pixel
+                       destruction with re-encode and re-decode confirmation;
+                       inline-image sample overwrite
+    sanitize.js        metadata, XMP, annotations, forms/AcroForm/XFA,
+                       attachments, JS/actions, OCG, thumbnails, outlines
   verify/
-    verify.js          independent checks, status aggregation
-    report.js          typed verification report (no secret values)
-    pdfjs-adapter.js   optional independent parser cross-check (Node)
-  pipeline.js          public orchestration API (load, search, redact, verify)
+    verify.js          the 14 checks, status aggregation
+    report.js          typed report, self-validation, text rendering
+    status.js          VERIFIED / FAILED / INCOMPLETE / UNSUPPORTED + RANK
+  engine.js            findRedactionTargets / redactDocument / analyseDocument
+  pipeline.js          orchestration over the legacy generation
+  limits.js            hard safety ceilings (bytes, objects, pages, depth)
+  version.js           ENGINE_VERSION / POLICY_VERSION, single source of truth
 ```
 
-### 2.2 Redaction correctness model
+### 2.3 Redaction correctness model
 
 - Every drawn glyph is addressed by `(stream, operatorIndex, glyphIndex)` and its **page-space quad**.
-- A redaction region is tested against glyph quads (not a rough baseline box).
-- Deleting a glyph replaces it with an exact-advance adjustment `[-advance*1000] TJ`, so all following glyphs keep their original positions. Adjacent surviving glyphs are emitted as a new string; the advance for deleted glyphs uses the *same* font metrics, `Tc`, `Tw`, `Tz` that were active when the original was drawn.
-- For invisible text (`Tr 3/7`), the glyph is removed outright (no kerning needed since nothing is painted) — but it is still counted as removed.
+- A redaction region is tested against glyph quads, not a rough baseline box.
+- Deleting a glyph removes it from the emitted string and inserts an exact-advance adjustment, so following glyphs keep their positions. The advance uses the same font metrics, `Tc`, `Tw` and `Tz` active when the glyph was drawn.
+- Invisible text (`Tr 3`/`Tr 7`) is removed outright and still counted as removed.
 - Surviving operators are re-emitted only when modified; unmodified spans are copied byte-for-byte.
-- The replacement content stream is built from the original decoded stream; Form XObjects, annotation appearance streams and any content stream that contains a matched glyph are rewritten and re-pointed.
+- Content streams containing a deleted glyph — including Form XObjects and annotation appearance streams — are rewritten and re-pointed.
 
-### 2.3 Reconstruction model
+### 2.4 Image redaction model
+
+1. Map the page-space rectangle through `invert(CTM)` into the image sample grid.
+2. Overwrite the sample bytes for the covered cells.
+3. Re-encode the image and replace the stream.
+4. **Re-decode the written stream** and confirm every covered sample differs from the original.
+
+There is no overlay path. A codec that cannot be decoded (DCT/JPX/CCITT/JBIG2)
+reports `UNSUPPORTED` for that region rather than approximating the edit.
+
+### 2.5 Reconstruction model
 
 1. Start from the source document graph.
-2. Apply content rewrites and image rewrites to the graph.
-3. Apply **sanitiser** (deny-list over catalog/page/annotation/form/attachments/actions/metadata).
-4. Run **reachability sweep** from the catalog root only.
-5. Serialize to a new file with a single classic xref, no `/Prev`, no incremental updates.
-6. Verification re-parses the serialized bytes with an independent reader path and, if present, `pdfjs-dist`.
+2. Apply content and image rewrites to the graph.
+3. Apply the **sanitiser** (deny-list over catalog, page, annotation, form, attachment, action layers, metadata).
+4. Run a **reachability sweep** from the catalog root only.
+5. Serialize a new file: a single classic xref, no `/Prev`, no incremental update, no `/Encrypt`.
+6. Verify by re-parsing the serialized bytes through an independent reader path, plus `pdfjs-dist` when it is installed.
 
-### 2.4 Verification statuses
+### 2.6 Verification statuses
 
 | Status | Meaning |
 | --- | --- |
 | `VERIFIED` | Every applicable check executed and passed |
 | `FAILED` | At least one executed check failed |
 | `INCOMPLETE` | Some checks could not execute (runtime limitation) |
-| `UNSUPPORTED` | Document uses structures the engine cannot safely process |
+| `UNSUPPORTED` | The document uses structures the engine cannot safely process |
 
 Aggregation is monotonic: `FAILED` > `UNSUPPORTED` > `INCOMPLETE` > `VERIFIED`.
+`buildReport` can raise a status but never lower one, and `validateReport`
+rejects any report whose headline is weaker than its own checks.
 
-## 3. Browser application
+## 3. Community edition
 
-- `index.html` + `web/` ES modules. No framework, no bundler required; optional CDN-free build.
-- Views: landing → workspace (upload → preview/render → discover → review → apply → verify → export).
-- Canvas rendering of pages (via a lightweight pure-JS renderer is out of scope; instead: text-layer layout preview + page thumbnails from embedded image XObjects where present; plus optional pdf.js adapter loaded only when the user opts in to "visual preview").
-- Interactive: page navigation, zoom, search highlight, click/drag region select, toggle detections, confirmation before destructive apply, verification report with per-check status, export PDF + report JSON.
-- Accessibility: semantic landmarks, labelled controls, focus-visible styles, `aria-live` status, keyboard-operable region selection, reduced-motion support.
-- Privacy: strict CSP meta, no network calls, object URL revocation, memory clearing on unload.
+- `index.html` + `app.js`: ES modules, no framework, no bundler, no build step.
+- Flow: upload → text/inventory preview → search or region select → apply → verify → export.
+- Rendering is a text-layer and inventory preview; there is no full-page rasteriser. When the independent parser is unavailable, verification records that check as *not performed* rather than passing it.
+- Privacy: strict CSP, no network calls from the page, object URLs revoked on unload, no analytics.
+
+The CLI exposes three commands — `redact`, `verify`, `inspect` — exiting
+`0 VERIFIED`, `1 FAILED`, `2 UNSUPPORTED`, `3 INCOMPLETE`, `64 USAGE`,
+`70 INTERNAL`. On `FAILED` no output file is written.
 
 ## 4. Enterprise API (modular monolith)
 
 ```
 server/
-  app.mjs             composition root, node:http server, routing, middleware
-  config.mjs          env-driven config, validation, feature flags
-  auth/               users, sessions, API keys (hashed), RBAC
-  orgs/               organisations, members, entitlements
-  documents/          upload, storage (encrypted), retention, deletion
-  jobs/               queue (in-process + SQLite-backed), workers, status, idempotency
-  redaction/          wraps src/ engine (worker pool)
-  audit/              append-only audit log
-  billing/            metering, plans, Stripe test-mode adapter (interface)
-  routes/             versioned REST handlers (/v1/...)
-  store/              SQLite repository layer (node:sqlite), migrations
-  observability/      /health, /ready, /metrics (Prometheus text)
+  index.mjs          process entry point; env-driven config, graceful shutdown
+  api.mjs            createApi(): routing, dispatch, body handling, error mapping
+  auth.mjs           API keys (scrypt), roles, permission matrix
+  store.mjs          JsonStore: atomic temp-file+rename persistence, mutation mutex
+  jobs.mjs           durable in-process queue; payloads held in memory only
+  runner.mjs         adapts queue → engine (mirror of the CLI's redact path)
+  audit.mjs          hash-chained append-only log with verify() and paging
+  metering.mjs       period usage, quota checked BEFORE work, usage recording
+  pii.mjs            rule detectors with checksum validation; masked output only
+  billing.mjs        billing seam and a null adapter that refuses all money moves
+  errors.mjs         ApiError, status table, success/error envelopes
 ```
 
-- Auth: API keys (`rl_...`), SHA-256 hashed at rest, prefix-indexed lookup, rotation; session cookies for the web console (HttpOnly, SameSite).
-- RBAC roles: `owner`, `admin`, `reviewer`, `viewer`.
-- Rate limits: token bucket per key and per IP.
-- Encryption at rest: AES-256-GCM with per-object nonce; key from `REDACTLOCAL_MASTER_KEY`.
-- Job lifecycle: `queued → running → completed | failed | rejected`; each job stores document hash, policy, verification report.
-- OpenAPI 3.1 spec in `docs/api/openapi.yaml`.
+- **Auth.** Keys are `rlk_<hex id>_<hex secret>`; only an scrypt digest and salt are stored. An unknown id still pays a derivation, so the endpoint is not a key-enumeration oracle.
+- **RBAC.** `owner`, `admin`, `analyst`, `viewer`, enforced at the route by permission name. `billing:read` is owner-only.
+- **Job lifecycle.** `queued → running → succeeded | failed`, plus `refused`. A job interrupted by a restart is requeued and then fails honestly as `spec_lost`: its selection was never written to disk, and guessing would redact the wrong thing.
+- **Objects.** Bytes are content-addressed (`<sha256>.pdf`) in a single object directory. Ownership is a **per-tenant record**, so two organisations holding the same file cannot see each other's document.
+- **Output artefacts.** A successful job writes its output object and registers ownership *before* the success status is committed. If that write throws, the job fails rather than pointing at bytes that were never stored.
+- **Rate limiting.** Fixed window per key id, in memory. A shared counter would be a dependency this single-process deployment shape does not need.
 
-## 5. SDKs & CLI
+**Not implemented in this build:** any database store (the store is one JSON
+document on disk), encryption at rest, retention sweeps, signed download URLs,
+webhooks, SSO, batch endpoints, and any live billing adapter. Object bytes are
+written unencrypted; an operator requiring encryption at rest must supply it at
+the volume layer. See `KNOWN_LIMITATIONS.md`.
 
-- `bin/redactlocal.mjs` — CLI (search, redact, verify, batch, serve).
-- `sdks/js/` — typed ESM client (zero deps, `fetch`+`FormData`).
-- `sdks/python/` — stdlib `urllib` client with typed dataclasses.
-- All SDKs tested against a locally started API server.
+## 5. Editions & entitlements
 
-## 6. Editions & entitlements
+`config/editions.mjs` defines exactly two editions: `community` (the local
+binary and page; entitled to no API feature) and `enterprise`. Every commercial
+number — input ceiling, pages per job, monthly redactions, batch size, retention
+days — is **clamped to the engine's hard safety ceilings** in `src/limits.js`
+before use. A commercial configuration may be stricter than the parser's limits
+and never looser.
 
-Config-driven (`config/editions.mjs`): `community`, `pro`, `business`, `enterprise`, `api`. Entitlements gate workflow features (batch, policies, SSO hooks, audit export), never core redaction safety.
+Pricing is configuration, every amount is integer minor units, and the whole
+table is marked `proposed: true` until a human decides otherwise.
 
-## 7. Deployment
+## 6. Deployment status
 
-- Dockerfile (Node 26 alpine), `docker-compose.yml` (api + worker + volume).
-- Self-hosted guide, backup/restore, upgrade, monitoring.
-- GitHub Actions CI: tests, lint, typecheck, dependency audit, licence check, security scan.
-
-## 8. Decision log
-
-See `docs/DECISIONS.md` for ADR-style entries (e.g. zero-dep engine, SQLite for API store, pdf.js only as optional independent verifier).
+There is no Dockerfile, no compose file, no CI workflow and no published image.
+A deployment today is `node server/index.mjs` behind whatever reverse proxy and
+volume the operator already runs. Defaults are deliberately conservative: the
+listener binds `127.0.0.1`, the edition defaults to `community` (not entitled to
+the API at all), and self-service organisation bootstrap is off unless
+`REDACTLOCAL_ALLOW_REG=1` is set.

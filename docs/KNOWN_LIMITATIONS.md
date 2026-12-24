@@ -1,37 +1,112 @@
 # RedactLocal — Known Limitations
 
-**Status:** living document · v0.2.0
+**Status:** living document · v0.2.0 · **Baseline:** `b95bdc3`
 
-RedactLocal does not claim perfect, universal redaction. The limitations below are current, deliberate, and surfaced in the UI and verification report.
+RedactLocal does not claim perfect, universal redaction. Every limitation below
+is current behaviour in this repository, verified against the code rather than
+carried forward from an earlier plan. Where a capability is absent, it is absent
+from the tree — not merely undocumented — and the verification report says so
+rather than implying the check ran.
 
 ## Engine
 
-1. **Encrypted PDFs** — detected and rejected (`EncryptedDocumentError`) unless the API/CLI is given a password. The browser build does not implement PDF decryption (AES/RC4 key derivation) yet; this is tracked in `REMAINING_WORK.md`.
-2. **Fonts without `/ToUnicode` and without a standard encoding** — glyphs mapped through a font program (embedded Type1/TrueType/Type3 without CMap). Best-effort decoding via `/Differences`; if bytes cannot be mapped, the page is marked `UNSUPPORTED` rather than assumed clean.
-3. **DCT/JPX (JPEG/JPEG2000) image pixel edits** — re-encoding JPEGs losslessly is not supported in the dependency-free core. Redacting an image region in a JPEG-backed XObject currently replaces the image with a clean opaque fill *and* removes the pixel source from the graph; partial-region edits inside a JPEG are reported `UNSUPPORTED` rather than silently approximating.
-4. **OCR** — optional, depends on a local OCR provider (e.g. `tesseract` or `tesseract.js`); not bundled. Without a provider, scanned pages produce a "no extractable text" warning and the export report says OCR did not run.
-5. **External AI providers** — never used by default; opt-in only, consent recorded. Not verified against any vendor in this environment.
-6. **Vector graphics** — text converted to outlines (paths) is not text and cannot be matched; manual region redaction removes the painted region only where the path is contained in an image; otherwise it is reported as a limitation.
-7. **Digital signatures** — a rebuilt document invalidates existing signatures. Signatures are not preserved; the report flags that signatures were removed.
-8. **JavaScript / rich media** — stripped entirely; not executed.
-9. **XFA forms** — the XFA XML payload is removed; AcroForm fields are flattened/removed.
-10. **Unusual render modes / clipping** — handled conservatively: if the engine cannot prove a glyph is invisible or clipped, it treats the glyph as visible and redactable.
+1. **Encrypted PDFs are rejected.** A document with `/Encrypt` raises
+   `EncryptedDocumentError` ([src/core/document.js:177](src/core/document.js)).
+   No build in this repository implements PDF decryption (AES/RC4 key
+   derivation), and there is no password option on the CLI or the API. Decrypt
+   the file with another tool first, or use an unencrypted copy.
+2. **Fonts without `/ToUnicode` and without a usable encoding.** Decoding falls
+   back to `/Encoding /Differences`, then to the declared or default encoding,
+   and records a warning on the font. If a byte still cannot be mapped, that text
+   cannot be *found* by a search term — a detection gap, not a claim that the
+   content is clean. The verifier reports what it could and could not re-read.
+3. **DCT / JPX / CCITT / JBIG2 image regions.** These codecs are not decodable in
+   the dependency-free core; `src/redact/images.js` refuses them by name and the
+   region is reported `UNSUPPORTED`. It is **not** replaced with a fill and never
+   covered by a drawn rectangle. Flate, LZW, RunLength and ASCIIHex-backed images
+   *are* decoded, overwritten at the sample level, and re-read back to confirm
+   every covered sample changed.
+4. **OCR is not bundled.** No provider ships and `tesseract` is not a dependency.
+   Scanned pages therefore have no text layer to match, and verification check 9
+   (`ocr-layer`) reports `INCOMPLETE` on any document carrying images —
+   `GET /v1/capabilities` returns `ocrProvider: false`.
+5. **No external AI provider adapter exists** — not disabled, not stubbed behind
+   a flag. Nothing in the engine, CLI or API can send document content anywhere.
+6. **Vector outlines are not text.** Text converted to paths cannot be matched by
+   search. A manual rectangle removes pixels only where the paint is inside a
+   decodable image XObject; otherwise the limitation is reported.
+7. **Digital signatures do not survive.** Rebuilding the document invalidates any
+   existing signature, and the sanitiser removes `/Perms` and `/SigFlags`
+   ([src/redact/sanitize.js](src/redact/sanitize.js)). The report does **not**
+   carry a separate "signatures removed" line, so a signature-bearing input needs
+   its own review.
+8. **JavaScript and rich media are stripped, not executed.** `/Names /JavaScript`,
+   `/OpenAction`, `/AA`, `/Renditions` and `AlternatePresentations` are removed.
+9. **XFA and AcroForm are removed**, not flattened into page content. Field
+   definitions and the XFA packet are both discarded, so a filled form does not
+   become static text — the values are gone.
+10. **Unusual render modes and clipping are conservative.** If the engine cannot
+    prove a glyph is invisible or clipped, it treats the glyph as visible and
+    redactable. Over-redacting is the safe direction.
+11. **Resource limits are compile-time constants.** The ceilings in
+    `src/limits.js` are `Object.freeze`d (256 MiB input, 50 000 pages, 500 000
+    objects, depth caps). No environment variable or API setting raises them;
+    changing one requires a code change and a re-test.
 
 ## Product
 
-11. The browser preview renders the text layer and image thumbnails without a full PDF rasteriser; optional "visual preview" uses `pdfjs-dist` when the user enables it (extra download).
-12. Browser-side processing does not defend against compromised devices, malicious extensions, or local malware.
-13. Very large documents (hundreds of MB) are processed in memory; limits are documented and configurable.
+12. **The browser page has no PDF rasteriser.** `app.js` renders a text-layer
+    preview and match highlighting; `pdfjs-dist` is not imported by the page and
+    there is no "visual preview" switch. What the preview shows is what the
+    extractor found, not what a PDF reader would paint — a glyph it missed is
+    invisible there while still present in the file.
+13. **Browser-side processing does not defend against a compromised device,
+    malicious extension or local malware.** Out of scope to defend, in scope to
+    disclose.
+14. **The page ships without a Content-Security-Policy meta tag.** `app.js` makes
+    no network requests and loads no third-party assets, but that is a property
+    of the code as written, not a policy the browser enforces.
+15. **Documents are processed in memory**, bounded by the fixed limits above.
 
 ## Enterprise API
 
-14. SQLite storage is the default single-node store (adequate for pilots/self-hosting); PostgreSQL migration path is documented but not implemented.
-15. SSO (SAML/OIDC) is designed for but not implemented; RBAC and API-key auth are implemented.
-16. Billing is Stripe **test-mode** only; no live payment processing.
-17. Retention, encryption at rest, and audit logs are implemented; SQLite runs in WAL mode without OS-level disk encryption by default.
-18. No formal certification (SOC 2 / ISO 27001 / GDPR / DPDP). Controls and gaps are documented in the compliance-readiness docs.
+16. **Storage is a JSON document, not a database.** `JsonStore` keeps all metadata
+    in one `store.json` written atomically (temp file + rename) and bytes in a
+    content-addressed `objects/` directory. No SQLite, no WAL, no PostgreSQL path,
+    no migration toolchain. Mutations serialise through one in-process chain, so
+    this is a single-node pilot store, not a path to horizontal scale.
+17. **No encryption at rest.** Object bytes and `store.json` are plaintext on the
+    operator's disk. Encrypting the volume is the operator's responsibility, and
+    this build does not claim to do it.
+18. **No retention enforcement.** `retentionDays` is an entitlement field that no
+    code reads. Nothing sweeps old objects, and there is no document-deletion
+    endpoint — `DELETE` exists for API keys only.
+19. **No billing integration ships.** `createBilling` without an adapter returns
+    `enabled: false` and a null adapter whose money methods throw
+    `not_implemented`; `GET /v1/billing` states plainly that the deployment cannot
+    take payment. `REDACTLOCAL_BILLING_LIVE=true` without an adapter refuses to
+    start.
+20. **No SSO.** SAML/OIDC are design notes only. API keys (scrypt digests over a
+    prefixed public id) and RBAC over `owner`/`admin`/`analyst`/`viewer` are
+    implemented.
+21. **No key rotation operation.** A key can be revoked (`DELETE /v1/keys/:id`)
+    but not rotated in place; rotation is revoke-and-mint.
+22. **Rate limiting is per key, in memory, fixed window** (600 requests/minute).
+    There is no per-IP limit and no shared counter, so a multi-process deployment
+    would enforce it per process. No per-job timeout is enforced.
+23. **The API serves plaintext HTTP.** TLS is expected to terminate in front of
+    it; the process implements none and binds loopback by default.
+24. **Redaction selections never reach disk.** Job payloads live in memory for the
+    life of the job. A restart mid-queue fails the job with `spec_lost` rather
+    than resuming — a deliberate trade, since persisting terms would put the
+    answer key beside the document they unlock.
 
 ## Verification
 
-19. The independent parser cross-check (`pdfjs-dist`) is optional and only available where the package is installed (Node/CLI/API, not the zero-dep browser build).
-20. Verification asserts *absence of configured terms/categories*; it cannot prove that no unknown sensitive value exists in the document — discovery coverage is bounded by the policy used.
+25. **The independent-parser cross-check is optional and Node-only.**
+    `pdfjs-dist` is a devDependency: it runs in the CLI and API and is
+    unavailable in the zero-dependency browser build. When skipped, the report
+    records the check as *not performed*, never as passed.
+26. **Verification proves absence of what was searched for.** It cannot prove that
+    no unknown sensitive value remains; discovery coverage is bounded by the
+    terms, patterns and detectors actually configured.
