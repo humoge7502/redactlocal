@@ -21,7 +21,7 @@
 // Deliberately zero third-party dependencies.
 
 import { createServer } from 'node:http';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 
@@ -570,6 +570,50 @@ export function createApi({
       raw: bytes,
       headers: { 'content-type': 'application/pdf', 'content-length': String(bytes.length) },
     };
+  });
+
+  route('DELETE', /^\/v1\/documents\/([^/]+)$/, async (ctx) => {
+    const caller = requireCaller(ctx.req);
+    requirePermission(caller, PERMISSION.DOCUMENT_WRITE);
+    const id = ctx.params[0];
+    if (!HASH.test(String(id))) throw notFound('No such document');
+    const key = docKey(caller.org.id, id);
+    const at = now();
+    const result = await store.mutate((state) => {
+      const record = state.documents[key];
+      if (!record) return null;
+      // A document with work still running or a review left open is not safe
+      // to delete: the job would either fail looking for its bytes or succeed
+      // and write an output nobody asked for. Refuse and name what is in the way.
+      const activeJob = Object.values(state.jobs).find(
+        (j) => j.orgId === caller.org.id && j.documentId === id
+          && (j.status === 'queued' || j.status === 'running'),
+      );
+      if (activeJob) {
+        throw new ApiError('conflict', `This document has an active job (${activeJob.id}); wait for it to finish`);
+      }
+      const openReview = Object.values(state.reviews).find(
+        (r) => r.orgId === caller.org.id && r.documentId === id && r.status === 'open',
+      );
+      if (openReview) {
+        throw new ApiError('conflict', `This document has an open review (${openReview.id}); apply or resolve it first`);
+      }
+      delete state.documents[key];
+      audit.append({
+        at, actorId: caller.keyRecord.id, orgId: caller.org.id, action: 'document.deleted',
+        target: id, outcome: 'success', meta: { bytes: record.bytes, derived: Boolean(record.derived) },
+      });
+      // Object bytes are content-addressed and may be shared by another tenant
+      // that uploaded the same file; remove the blob only when no record still
+      // points at it.
+      const shared = Object.values(state.documents).some((d) => d.id === id);
+      return { shared };
+    });
+    if (!result) throw notFound('No such document');
+    if (!result.shared) {
+      await rm(objectPath(id), { force: true }).catch(() => {});
+    }
+    return { body: successEnvelope({ deleted: true, documentId: id }) };
   });
 
   // ---- redaction jobs -----------------------------------------------------

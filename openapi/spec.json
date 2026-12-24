@@ -298,6 +298,40 @@
           }
         },
         "operationId": "downloadDocument"
+      },
+      "delete": {
+        "tags": [
+          "documents"
+        ],
+        "summary": "Delete a document",
+        "description": "Removes the document record for the owning tenant and deletes the stored bytes when no other record shares the content hash. Refused with 409 while an active job or an open review references the document; an unknown or foreign id is a 404 that does not confirm existence. Audited as document.deleted.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/DocumentId"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The document was deleted.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "operationId": "deleteDocument"
       }
     },
     "/v1/redactions": {

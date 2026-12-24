@@ -211,6 +211,14 @@ export class RedactLocalClient {
     return this._request('GET', `/v1/documents/${encodeURIComponent(documentId)}`, { raw: true });
   }
 
+  /**
+   * Delete a document by content id. Refused with 409 while an active job or
+   * an open review references it; an unknown or foreign id is a 404.
+   */
+  async deleteDocument(documentId) {
+    return this._data('DELETE', `/v1/documents/${encodeURIComponent(documentId)}`);
+  }
+
   // ---- redaction ---------------------------------------------------------
 
   /**

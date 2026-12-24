@@ -19,6 +19,7 @@ import json
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -132,6 +133,25 @@ def main() -> int:
         check("download round-trips the file", len(back) == len(pdf),
               f"{len(back)} vs {len(pdf)}")
         check("downloaded bytes are a PDF", back[:5] == b"%PDF-", repr(back[:8]))
+
+        # Upload a distinct PDF to delete; deleting the shared fixture would
+        # break every block below that depends on it.
+        stamp = str(int(time.time() * 1000)).encode()
+        temp_pdf = pdf + b"\n%" + stamp
+        temp_up = owner.upload(temp_pdf)
+        temp_id = temp_up["documentId"]
+        check("a distinct document uploads for deletion", temp_id != document_id)
+        removed = owner.delete_document(temp_id)
+        check("a document can be deleted",
+              removed.get("deleted") is True and removed.get("documentId") == temp_id,
+              json.dumps(removed))
+        gone = None
+        try:
+            owner.download(temp_id)
+        except RedactLocalError as exc:
+            gone = exc
+        check("a deleted document is a 404", gone is not None and gone.status == 404,
+              str(gone.status) if gone else "")
 
         # ---- 4. Redaction, polling, report, output ----------------------
         job = owner.redact(document_id, terms=["Acme Corporation"])

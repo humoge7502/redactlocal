@@ -107,6 +107,21 @@ try {
     check('download returns bytes', back instanceof Uint8Array, typeof back);
     check('download round-trips the file', back.length === pdf.length, `${back.length} vs ${pdf.length}`);
     check('downloaded bytes are a PDF', Buffer.from(back.subarray(0, 5)).toString('latin1') === '%PDF-');
+
+    // Upload a distinct PDF to delete; deleting the shared fixture would
+    // break every block below that depends on it. The content hash differs
+    // because the text carries a unique stamp.
+    const tempPdf = serializeDoc(buildDoc([{
+      content: `BT /F1 12 Tf 72 700 Td (SDK delete candidate ${Date.now()}) Tj ET`,
+    }]));
+    const { documentId: tempId } = await owner.upload(tempPdf);
+    check('a distinct document uploads for deletion', tempId !== documentId);
+    const removed = await owner.deleteDocument(tempId);
+    check('a document can be deleted', removed.deleted === true && removed.documentId === tempId,
+      JSON.stringify(removed));
+    let gone = null;
+    try { await owner.download(tempId); } catch (err) { gone = err; }
+    check('a deleted document is a 404', gone && gone.status === 404, String(gone && gone.status));
   }
 
   // ---- 4. Redaction, polling, report, output -----------------------------

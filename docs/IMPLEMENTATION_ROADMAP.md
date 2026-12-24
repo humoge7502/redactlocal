@@ -138,10 +138,15 @@ landed in the API instead, and the OCR adapter does not exist at all.
       `test/api.test.mjs` and both SDK suites.
 - [ ] Session authentication. API keys only.
 - [ ] Retention enforcement — `retentionDays` is an entitlement field no code reads.
-- [ ] Document deletion endpoint. `DELETE` exists for API keys only.
+- [x] Document deletion endpoint — `DELETE /v1/documents/:id` in `server/api.mjs`:
+      owner-scoped (viewer gets 403), unknown/foreign id is a 404 that does not
+      confirm existence, 409 while an active job or an open review references
+      the document, removes the content-addressed blob only when no other
+      record shares the hash, audited as `document.deleted`; covered by the
+      document-deletion block of `test/api.test.mjs` and both SDK suites.
 - [ ] Metrics endpoint.
 - [ ] Per-job timeouts, per-IP rate limits, shared rate-limit counter.
-- [x] OpenAPI 3.1 specification — `openapi/spec.json`, 26 paths / 29 operations
+- [x] OpenAPI 3.1 specification — `openapi/spec.json`, 26 paths / 30 operations
       matching the live router, full request/response schemas and the 15-code
       error vocabulary. `test/openapi.test.mjs` compares the document with
       `createApi().routes` in both directions and pins the `ErrorCode`, `Role`,
@@ -159,7 +164,7 @@ landed in the API instead, and the OCR adapter does not exist at all.
       typed, so an encrypted document or a refused filter exits `2` rather than
       being reported as a crash.
 - [x] JS SDK — `sdk/javascript/redact-local.js`, zero-dependency ESM on `fetch`,
-      covering all 29 operations; typed `RedactLocalError` carrying the
+      covering all 30 operations; typed `RedactLocalError` carrying the
       server's code, status and request id. `sdk/javascript/test.mjs` drives it
       against a real server on an ephemeral loopback port (92 assertions).
 - [x] Python SDK — `sdk/python/redact_local/client.py`, zero-dependency on

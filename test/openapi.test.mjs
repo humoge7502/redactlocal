@@ -104,8 +104,11 @@ try {
       JSON.stringify(phantom));
     check('the router registers exactly the routes under test',
       live.size === api.routes.length, `${live.size} of ${api.routes.length}`);
-    check('the document has the expected operation count', documented.size === 29,
-      String(documented.size));
+    // No hardcoded operation count: the bidirectional comparison above is the
+    // contract. A literal here would only fail every time a route is added,
+    // and would never catch anything the set comparison does not already.
+    check('every operation is reachable through the router', documented.size === live.size,
+      `${documented.size} vs ${live.size}`);
   }
 
   // ---- 2. Every operation is usable by a generator ----------------------

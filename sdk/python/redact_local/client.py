@@ -241,6 +241,12 @@ class RedactLocalClient:
             raw=True,
         )
 
+    def delete_document(self, document_id: str) -> Dict[str, Any]:
+        """Delete a document by content id. 409 while an active job or open review references it."""
+        return self._data(
+            "DELETE", "/v1/documents/" + urllib.parse.quote(document_id, safe="")
+        )
+
     # ---- redaction ---------------------------------------------------------
 
     def redact(

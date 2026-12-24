@@ -25,6 +25,7 @@ import { basicText, buildDoc, serializeDoc } from './helpers/fixtures.mjs';
 
 let problems = 0;
 let passed = 0;
+let seeded = null;
 
 function check(name, condition, detail) {
   if (condition) { passed++; return; }
@@ -359,7 +360,7 @@ try {
     // tenancy checks. Seeded directly because bootstrap is deliberately one-shot
     // and this test is about isolation, not provisioning.
     const otherOrgId = 'org_secondary_tenant';
-    const seeded = mintKey();
+    seeded = mintKey();
     const at = new Date().toISOString();
     await store.mutate((state) => {
       state.orgs[otherOrgId] = { id: otherOrgId, name: 'Second Tenant', edition: ent.edition, createdAt: at };
@@ -1072,6 +1073,57 @@ try {
       'comment text found in audit');
     check('the audit never carries the reviewed value',
       !JSON.stringify(finalAudit.body).includes(secret));
+  }
+
+  // ---- 21. Document deletion ---------------------------------------------
+  {
+    // Upload fresh, uniquely distinct PDFs so the deletion test does not
+    // disturb shared fixtures used above.
+    const stamp = Date.now();
+    const makePdf = (tag) => serializeDoc(buildDoc([{
+      content: `BT /F1 12 Tf 72 700 Td (Deletion candidate ${stamp} ${tag}) Tj ET`,
+    }]));
+    const fresh = await call('POST', '/v1/documents', { key: ownerKey, raw: Buffer.from(makePdf('fresh')) });
+    check('a fresh document uploads', fresh.status === 201, `${fresh.status}`);
+    const freshId = fresh.body?.data?.documentId;
+    check('the fresh id is a content hash', typeof freshId === 'string' && /^[0-9a-f]{64}$/.test(freshId));
+
+    // Viewer has document:read but not document:write → 403.
+    const asViewer = await call('DELETE', `/v1/documents/${freshId}`, { key: viewerKey });
+    check('a viewer cannot delete a document', asViewer.status === 403, `${asViewer.status}`);
+
+    // Unknown id is 404 and does not confirm anything.
+    const unknown = await call('DELETE', '/v1/documents/' + '0'.repeat(64), { key: ownerKey });
+    check('deleting an unknown document is 404', unknown.status === 404, `${unknown.status}`);
+
+    // An open review blocks deletion with a 409 naming the review.
+    const rev = await call('POST', '/v1/reviews', { key: ownerKey, body: { documentId: freshId } });
+    check('a review on the fresh document is created', rev.status === 201, `${rev.status}`);
+    const blocked = await call('DELETE', `/v1/documents/${freshId}`, { key: ownerKey });
+    check('a document with an open review cannot be deleted', blocked.status === 409,
+      `${blocked.status}`);
+    check('the conflict names the review', /review/.test(blocked.body?.error?.message ?? ''),
+      JSON.stringify(blocked.body).slice(0, 200));
+
+    // A clean document with no review deletes end to end.
+    const clean = await call('POST', '/v1/documents', {
+      key: ownerKey, raw: Buffer.from(makePdf('clean')),
+    });
+    const cleanId = clean.body?.data?.documentId;
+    check('a clean document uploads', clean.status === 201, `${clean.status}`);
+    const deleted = await call('DELETE', `/v1/documents/${cleanId}`, { key: ownerKey });
+    check('an owner can delete a document', deleted.status === 200, `${deleted.status}`);
+    check('the deletion is reported', deleted.body?.data?.deleted === true,
+      JSON.stringify(deleted.body).slice(0, 200));
+    const gone = await call('GET', `/v1/documents/${cleanId}`, { key: ownerKey });
+    check('a deleted document is no longer retrievable', gone.status === 404, `${gone.status}`);
+    const auditDel = await call('GET', '/v1/audit?limit=500', { key: ownerKey });
+    check('the deletion is audited',
+      auditDel.body?.data?.entries?.some((e) => e.action === 'document.deleted' && e.target === cleanId));
+
+    // A second tenant cannot delete this tenant's document.
+    const foreign = await call('DELETE', `/v1/documents/${freshId}`, { key: seeded.plaintext });
+    check('a foreign tenant cannot delete a document', foreign.status === 404, `${foreign.status}`);
   }
 
   console.log(`${passed} passed, ${problems} failed  — API contract`);
