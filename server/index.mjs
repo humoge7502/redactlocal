@@ -92,6 +92,26 @@ const api = createApi({
 
 const address = await api.listen(PORT, HOST);
 
+// Retention enforcement. Runs once at startup and then on an interval; the
+// interval is unref'd so it never keeps the process alive by itself. A
+// deployment that wants a different cadence can set REDACTLOCAL_RETENTION_MS.
+const RETENTION_INTERVAL_MS = Number(process.env.REDACTLOCAL_RETENTION_INTERVAL_MS ?? 60 * 60 * 1000);
+if (Number.isFinite(entitlements.retentionDays) && entitlements.retentionDays > 0) {
+  const sweep = () => {
+    api.purgeExpired().then((r) => {
+      if (r.documents || r.jobs) {
+        process.stdout.write(`Retention expired ${r.documents} document(s), ${r.jobs} job(s)\n`);
+      }
+    }).catch((err) => {
+      process.stderr.write(`retention sweep failed: ${err && err.message ? err.message : err}\n`);
+    });
+  };
+  sweep();
+  if (Number.isFinite(RETENTION_INTERVAL_MS) && RETENTION_INTERVAL_MS > 0) {
+    setInterval(sweep, RETENTION_INTERVAL_MS).unref();
+  }
+}
+
 process.stdout.write(
   `RedactLocal API listening on http://${HOST}:${address.port} `
   + `(edition: ${EDITION}, engine: ${entitlements.edition === EDITIONS.ENTERPRISE ? 'enterprise' : 'community'})\n`,

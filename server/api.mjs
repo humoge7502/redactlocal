@@ -1483,11 +1483,73 @@ export function createApi({
         // Derived from the verifier's own export so this figure cannot drift
         // from the checks the engine actually implements.
         verificationChecks: VERIFICATION_CHECKS.length,
+        // Days documents and finished jobs are kept before expiration.
+        // 0 means retention enforcement is disabled for this edition.
+        retentionDays: entitlements.retentionDays,
         engineVersion: version.engine,
         policyVersion: version.policy,
       }),
     };
   });
+
+  // ---- retention ----------------------------------------------------------
+  //
+  // `entitlements.retentionDays` was an entitlement field no code read: an
+  // Enterprise deployment advertised 30-day retention while keeping everything
+  // forever. Enforcement here removes documents and finished jobs whose
+  // `createdAt` is older than the window. It never deletes the audit log (that
+  // is the compliance record), never deletes a document with an active job or
+  // an open review, and never deletes a blob still referenced by another
+  // tenant's record (objects are content-addressed and shared).
+  //
+  // The cutoff is computed from the caller-supplied `now`, so the same code
+  // path is testable without sleeping for thirty days.
+  async function purgeExpired({ now: at = now() } = {}) {
+    const days = entitlements.retentionDays;
+    if (!Number.isFinite(days) || days <= 0) return { documents: 0, jobs: 0 };
+    const cutoffMs = Date.parse(at) - days * 24 * 60 * 60 * 1000;
+    if (!Number.isFinite(cutoffMs)) throw new Error(`purgeExpired needs a valid timestamp, got ${JSON.stringify(at)}`);
+    const cutoff = new Date(cutoffMs).toISOString();
+
+    const removed = await store.mutate((state) => {
+      const goneDocs = [];
+      for (const [key, doc] of Object.entries(state.documents)) {
+        if (doc.createdAt >= cutoff) continue;
+        const busy = Object.values(state.jobs).some(
+          (j) => j.documentId === doc.id && (j.status === 'queued' || j.status === 'running'),
+        );
+        const reviewed = Object.values(state.reviews).some(
+          (r) => r.documentId === doc.id && r.status === 'open',
+        );
+        if (busy || reviewed) continue;
+        delete state.documents[key];
+        goneDocs.push(doc.id);
+        audit.append({
+          at, actorId: 'system', orgId: doc.orgId, action: 'document.expired',
+          target: doc.id, outcome: 'success', meta: { bytes: doc.bytes, retentionDays: days },
+        });
+      }
+      let goneJobs = 0;
+      for (const [id, job] of Object.entries(state.jobs)) {
+        if (job.createdAt >= cutoff) continue;
+        if (job.status === 'queued' || job.status === 'running') continue;
+        delete state.jobs[id];
+        goneJobs++;
+      }
+      return { goneDocs, goneJobs };
+    });
+
+    // Remove blobs no remaining document record references.
+    let blobs = 0;
+    for (const id of new Set(removed.goneDocs)) {
+      const stillReferenced = Object.values(store.state.documents).some((d) => d.id === id);
+      if (!stillReferenced) {
+        await rm(objectPath(id), { force: true }).catch(() => {});
+        blobs++;
+      }
+    }
+    return { documents: removed.goneDocs.length, jobs: removed.goneJobs, blobs };
+  }
 
   // ---- dispatch -----------------------------------------------------------
   async function dispatch(req, res, requestId) {
@@ -1539,6 +1601,8 @@ export function createApi({
   return {
     server,
     routes,
+    /** Delete documents and finished jobs older than the retention window. */
+    purgeExpired,
     /** Listen on an ephemeral port when `port` is 0. Resolves with the address. */
     listen(port = 0, host = '127.0.0.1') {
       return new Promise((resolve, reject) => {

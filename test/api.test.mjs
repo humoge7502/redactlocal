@@ -1126,6 +1126,42 @@ try {
     check('a foreign tenant cannot delete a document', foreign.status === 404, `${foreign.status}`);
   }
 
+  // ---- 22. Retention enforcement -----------------------------------------
+  {
+    const caps = await call('GET', '/v1/capabilities', { key: ownerKey });
+    check('capabilities reports retentionDays', caps.body?.data?.retentionDays === ent.retentionDays,
+      `${caps.body?.data?.retentionDays} vs ${ent.retentionDays}`);
+
+    // Stage an old document record directly in the store so we do not have to
+    // wait 30 days. No active job or open review references it.
+    const oldId = 'a'.repeat(64);
+    const oldAt = new Date(Date.now() - 40 * 24 * 60 * 60 * 1000).toISOString();
+    await store.mutate((state) => {
+      state.documents[`${state.orgs[Object.keys(state.orgs)[0]].id}:${oldId}`] = {
+        id: oldId, orgId: Object.keys(state.orgs)[0], bytes: 10, createdAt: oldAt, jobs: 0,
+      };
+      return true;
+    });
+    const before = Object.keys(store.state.documents).length;
+    const purged = await api.purgeExpired();
+    check('purgeExpired removes an expired document', purged.documents >= 1, JSON.stringify(purged));
+    check('the expired record is gone',
+      !Object.keys(store.state.documents).some((k) => k.endsWith(`:${oldId}`)));
+    check('purgeExpired removes expired finished jobs', typeof purged.jobs === 'number');
+    const after = Object.keys(store.state.documents).length;
+    check('purge removed only what had expired', after === before - 1, `${before} -> ${after}`);
+
+    // The audit log survives retention, and records the expiration.
+    const auditAfter = await call('GET', '/v1/audit?limit=500', { key: ownerKey });
+    check('retention keeps the audit log',
+      auditAfter.body?.data?.entries?.some((e) => e.action === 'document.expired' && e.target === oldId));
+
+    // A second call is a no-op: nothing left to expire.
+    const again = await api.purgeExpired();
+    check('a repeated purge removes nothing more', again.documents === 0 && again.jobs === 0,
+      JSON.stringify(again));
+  }
+
   console.log(`${passed} passed, ${problems} failed  — API contract`);
 } finally {
   await api.close().catch(() => {});

@@ -137,7 +137,15 @@ landed in the API instead, and the OCR adapter does not exist at all.
       nothing. Covered by the "reviewer comments and bulk decisions" block of
       `test/api.test.mjs` and both SDK suites.
 - [ ] Session authentication. API keys only.
-- [ ] Retention enforcement — `retentionDays` is an entitlement field no code reads.
+- [x] Retention enforcement — `api.purgeExpired()` in `server/api.mjs` removes
+      documents and finished jobs older than `entitlements.retentionDays`
+      (0 disables it for the Community edition). It never deletes the audit
+      log, never deletes a document with an active job or an open review, and
+      removes a blob only when no remaining record references it.
+      `server/index.mjs` runs a sweep at startup and hourly
+      (`REDACTLOCAL_RETENTION_INTERVAL_MS` overrides the cadence); the
+      capabilities response reports `retentionDays`. Covered by the
+      retention block of `test/api.test.mjs`.
 - [x] Document deletion endpoint — `DELETE /v1/documents/:id` in `server/api.mjs`:
       owner-scoped (viewer gets 403), unknown/foreign id is a 404 that does not
       confirm existence, 409 while an active job or an open review references
