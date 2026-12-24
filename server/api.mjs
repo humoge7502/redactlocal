@@ -38,6 +38,8 @@ import { ENGINE_VERSION, POLICY_VERSION } from '../src/version.js';
 import { LIMITS } from '../src/limits.js';
 
 const JSON_LIMIT = 1 << 20;
+/** A comment is a note, not a document. Bound it so the store stays small. */
+const COMMENT_LIMIT = 4000;
 /** Generous default for a document upload; the entitlement's own ceiling wins. */
 const DOCUMENT_LIMIT = Math.min(64 << 20, LIMITS.maxInputBytes);
 const HASH = /^[0-9a-f]{64}$/;
@@ -235,6 +237,15 @@ function publicReview(review) {
     assignedBy: review.assignedBy ?? null,
     assignedAt: review.assignedAt ?? null,
     decidedBy,
+    // Comments are operator-authored free text, returned as stored. See the
+    // note above the comment route for why they are not scanned.
+    comments: (review.comments ?? []).map((m) => ({
+      id: m.id,
+      candidateId: m.candidateId ?? null,
+      body: m.body,
+      authorId: m.authorId,
+      createdAt: m.createdAt,
+    })),
     counts: {
       total: review.candidates.length,
       accepted,
@@ -917,6 +928,246 @@ export function createApi({
         // GET /v1/keys and in every audit entry as actorId. The review's
         // content is not touched here at all.
         meta: { assignedTo: body.assignedTo, previous },
+      });
+      return target;
+    });
+
+    return { body: successEnvelope(publicReview(updated)) };
+  });
+
+  // ---- reviewer comments --------------------------------------------------
+  //
+  // A review recorded offsets and decisions; it had nowhere to put the reason.
+  // "Why was this one rejected" lived outside the product, in chat, where it
+  // stopped existing the moment the review was applied.
+  //
+  // Comment bodies are operator-authored free text, stored and returned
+  // verbatim. They are deliberately NOT scanned for the document's values: a
+  // scanner would have to hold the literals to compare against, and could only
+  // ever catch values it already knows. The honest consequence is stated in the
+  // docs and in the audit rule below — a reviewer who pastes a secret into a
+  // comment has written it into the review record. The audit stores the comment
+  // id, the candidate it attaches to and a character count, never the prose.
+
+  function commentId() {
+    return `cmt_${randomBytes(9).toString('base64url')}`;
+  }
+
+  function publicComment(m) {
+    return {
+      id: m.id,
+      candidateId: m.candidateId ?? null,
+      body: m.body,
+      authorId: m.authorId,
+      createdAt: m.createdAt,
+    };
+  }
+
+  route('POST', /^\/v1\/reviews\/([^/]+)\/comments$/, async (ctx) => {
+    const caller = requireCaller(ctx.req);
+    requireReviewFeature(caller);
+
+    const review = ownedReview(ctx.params[0], caller.org.id);
+    if (review.status !== 'open') {
+      throw new ApiError('conflict', `This review is ${review.status}; comments are closed`);
+    }
+
+    const body = await readJSON(ctx.req);
+    if (typeof body.body !== 'string' || body.body.trim() === '') {
+      throw badRequest('body is required and must be a non-empty string');
+    }
+    if (body.body.length > COMMENT_LIMIT) {
+      throw badRequest(`a comment is limited to ${COMMENT_LIMIT} characters`);
+    }
+    if (body.candidateId !== undefined && body.candidateId !== null) {
+      if (typeof body.candidateId !== 'string') throw badRequest('candidateId must be a string');
+      // A comment pinned to a candidate that does not exist would be invisible
+      // in the candidate view and unfindable later; refuse it by name.
+      if (!review.candidates.some((c) => c.id === body.candidateId)) {
+        throw badRequest(`no candidate ${JSON.stringify(body.candidateId)} in this review`);
+      }
+    }
+
+    const at = now();
+    const comment = {
+      id: commentId(),
+      candidateId: body.candidateId ?? null,
+      body: body.body,
+      authorId: caller.keyRecord.id,
+      createdAt: at,
+    };
+
+    const updated = await store.mutate((state) => {
+      const target = state.reviews[review.id];
+      if (!target) throw notFound('No such review');
+      if (target.status !== 'open') {
+        throw new ApiError('conflict', 'This review is no longer open');
+      }
+      if (!Array.isArray(target.comments)) target.comments = [];
+      target.comments.push(comment);
+      target.updatedAt = at;
+      audit.append({
+        at, actorId: caller.keyRecord.id, orgId: caller.org.id, action: 'review.commented',
+        target: target.id, outcome: 'success',
+        meta: {
+          commentId: comment.id,
+          candidateId: comment.candidateId,
+          characters: comment.body.length,
+        },
+      });
+      return target;
+    });
+
+    return { status: 201, body: successEnvelope(publicReview(updated)) };
+  });
+
+  route('GET', /^\/v1\/reviews\/([^/]+)\/comments$/, async (ctx) => {
+    const caller = requireCaller(ctx.req);
+    requirePermission(caller, PERMISSION.DOCUMENT_READ);
+    requireFeature(FEATURES.REVIEW_WORKFLOW);
+    const review = ownedReview(ctx.params[0], caller.org.id);
+    return { body: successEnvelope((review.comments ?? []).map(publicComment)) };
+  });
+
+  route('DELETE', /^\/v1\/reviews\/([^/]+)\/comments\/([^/]+)$/, async (ctx) => {
+    const caller = requireCaller(ctx.req);
+    requireReviewFeature(caller);
+
+    const review = ownedReview(ctx.params[0], caller.org.id);
+    if (review.status !== 'open') {
+      throw new ApiError('conflict', `This review is ${review.status}; comments are closed`);
+    }
+
+    const id = ctx.params[1];
+    const at = now();
+    const result = await store.mutate((state) => {
+      const target = state.reviews[review.id];
+      if (!target || target.status !== 'open') {
+        throw new ApiError('conflict', 'This review is no longer open');
+      }
+      const list = Array.isArray(target.comments) ? target.comments : [];
+      const index = list.findIndex((m) => m.id === id);
+      // A comment is its author's words. An owner deleting someone else's note
+      // would rewrite the record of what that reviewer said, so deletion is
+      // restricted to the author — and a comment that is not yours is reported
+      // exactly like one that does not exist, so the API never confirms it.
+      if (index === -1 || list[index].authorId !== caller.keyRecord.id) return null;
+      list.splice(index, 1);
+      target.updatedAt = at;
+      audit.append({
+        at, actorId: caller.keyRecord.id, orgId: caller.org.id, action: 'review.comment_deleted',
+        target: target.id, outcome: 'success', meta: { commentId: id },
+      });
+      return { deleted: true };
+    });
+    if (!result) throw notFound('No such comment');
+    return { body: successEnvelope(result) };
+  });
+
+  // ---- bulk decisions -----------------------------------------------------
+  //
+  // One document can carry dozens of candidates, and approving them one click
+  // at a time is exactly where a reviewer stops reading and starts clicking.
+  // A bulk call is therefore required to state what it selects — detector
+  // types, a confidence band, or explicit candidate ids. There is no implicit
+  // "everything": an empty body must never approve a page of findings.
+  //
+  // The selector is honoured twice: once to answer the request, and once inside
+  // the mutation, because the review can change between the read and the write
+  // and a filter that matched an older snapshot must not decide a candidate a
+  // human has since touched.
+
+  route('POST', /^\/v1\/reviews\/([^/]+)\/decisions\/bulk$/, async (ctx) => {
+    const caller = requireCaller(ctx.req);
+    requireReviewFeature(caller);
+
+    const review = ownedReview(ctx.params[0], caller.org.id);
+    if (review.status !== 'open') {
+      throw new ApiError('conflict', `This review is ${review.status}; decisions are closed`);
+    }
+
+    const body = await readJSON(ctx.req);
+    if (body.decision !== 'accepted' && body.decision !== 'rejected' && body.decision !== 'pending') {
+      throw badRequest('decision must be accepted, rejected or pending');
+    }
+
+    const types = body.types === undefined ? null : body.types;
+    if (types !== null && (!Array.isArray(types) || types.some((t) => typeof t !== 'string'))) {
+      throw badRequest('types must be an array of detector type strings');
+    }
+    if (body.confidence !== undefined && body.confidence !== 'high' && body.confidence !== 'medium') {
+      throw badRequest('confidence must be high or medium');
+    }
+    const ids = body.candidateIds === undefined ? null : body.candidateIds;
+    if (ids !== null && (!Array.isArray(ids) || ids.some((i) => typeof i !== 'string'))) {
+      throw badRequest('candidateIds must be an array of candidate ids');
+    }
+    // Bulk decisions default to pending-only: re-deciding work another reviewer
+    // already signed off is the one thing a bulk call must not do silently.
+    const onlyPending = body.onlyPending !== false;
+
+    if (ids === null && types === null && body.confidence === undefined) {
+      throw badRequest('a bulk decision needs a selector: types, confidence or candidateIds');
+    }
+    if (ids) {
+      for (const id of ids) {
+        if (!review.candidates.some((c) => c.id === id)) {
+          throw badRequest(`no candidate ${JSON.stringify(id)} in this review`);
+        }
+      }
+    }
+
+    const matches = (candidate) => {
+      if (onlyPending && candidate.decision !== 'pending') return false;
+      if (types && !types.includes(candidate.type)) return false;
+      if (body.confidence !== undefined && candidate.confidence !== body.confidence) return false;
+      if (ids && !ids.includes(candidate.id)) return false;
+      return true;
+    };
+
+    if (!review.candidates.some(matches)) {
+      // A bulk call that decides nothing is a client bug, and reporting it as
+      // success would let a caller believe findings were handled when they were
+      // not — the exact failure mode this endpoint exists to avoid.
+      throw badRequest('the selector matched no candidates that are still pending');
+    }
+
+    const at = now();
+    const updated = await store.mutate((state) => {
+      const target = state.reviews[review.id];
+      if (!target || target.status !== 'open') {
+        throw new ApiError('conflict', 'This review is no longer open');
+      }
+      let changed = 0;
+      let matched = 0;
+      for (const candidate of target.candidates) {
+        if (!matches(candidate)) continue;
+        matched++;
+        if (candidate.decision !== body.decision) {
+          candidate.decision = body.decision;
+          // Same attribution rule as a single decision: the key that made the
+          // call is recorded on each candidate it touched, and a revert to
+          // pending clears it rather than leaving a claim nobody stands behind.
+          candidate.decidedBy = body.decision === 'pending' ? null : caller.keyRecord.id;
+          candidate.decidedAt = body.decision === 'pending' ? null : at;
+          changed++;
+        }
+      }
+      target.updatedAt = at;
+      audit.append({
+        at, actorId: caller.keyRecord.id, orgId: caller.org.id, action: 'review.bulk_decided',
+        target: target.id, outcome: 'success',
+        meta: {
+          decision: body.decision,
+          matched,
+          changed,
+          selector: {
+            types: types ?? undefined,
+            confidence: body.confidence,
+            candidateIds: ids ? ids.length : undefined,
+            onlyPending,
+          },
+        },
       });
       return target;
     });

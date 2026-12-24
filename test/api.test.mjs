@@ -842,6 +842,238 @@ try {
       !JSON.stringify(finalAudit.body).includes(secret));
   }
 
+  // ---- 20. Reviewer comments and bulk decisions ---------------------------
+  //
+  // A reviewer could decide a candidate but not say why, and had to click every
+  // candidate one at a time. Both gaps are closed here. The properties that
+  // matter: a comment is attributed and audited without its prose, deletion is
+  // the author's alone, a bulk call must name what it selects (an empty body
+  // must never approve a page of findings), and a bulk call never silently
+  // re-decides work another reviewer already signed off.
+  {
+    const keyList = await call('GET', '/v1/keys', { key: ownerKey });
+    const idFor = (role) => keyList.body.data.find((k) => k.role === role)?.id;
+    const ownerKeyId = idFor('owner');
+    const analystKeyId = idFor('analyst');
+
+    const created = await call('POST', '/v1/reviews', { key: ownerKey, body: { documentId } });
+    check('a comment review is created', created.status === 201, `${created.status}`);
+    const review = created.body.data;
+    check('a new review reports no comments', Array.isArray(review.comments) && review.comments.length === 0,
+      JSON.stringify(review.comments));
+
+    // A comment is text, attributed and pinned. Nothing here is a document
+    // value; the prose is the reviewer's own words.
+    const added = await call('POST', `/v1/reviews/${review.id}/comments`, {
+      key: analystKey, body: { body: 'Checked the invoice header against the statement.' },
+    });
+    check('a comment is accepted', added.status === 201,
+      `${added.status} ${JSON.stringify(added.body).slice(0, 200)}`);
+    const comment = added.body.data.comments[0];
+    check('the comment is attributed to its author', comment.authorId === analystKeyId,
+      JSON.stringify(comment.authorId));
+    check('an unpinned comment has no candidateId', comment.candidateId === null);
+    check('the comment is timestamped', typeof comment.createdAt === 'string');
+
+    const empty = await call('POST', `/v1/reviews/${review.id}/comments`, {
+      key: analystKey, body: { body: '   ' },
+    });
+    check('an empty comment is refused', empty.status === 400, `${empty.status}`);
+
+    const long = await call('POST', `/v1/reviews/${review.id}/comments`, {
+      key: analystKey, body: { body: 'x'.repeat(4001) },
+    });
+    check('an over-long comment is refused', long.status === 400, `${long.status}`);
+
+    const pinned = await call('POST', `/v1/reviews/${review.id}/comments`, {
+      key: analystKey, body: { body: 'Confirming this address with the client.', candidateId: review.candidates[0].id },
+    });
+    check('a comment can be pinned to a candidate', pinned.status === 201, `${pinned.status}`);
+    const pinnedComment = pinned.body.data.comments.find((m) => m.candidateId === review.candidates[0].id);
+    check('the pinned comment records its candidate', Boolean(pinnedComment));
+
+    const bogusPin = await call('POST', `/v1/reviews/${review.id}/comments`, {
+      key: analystKey, body: { body: 'nope', candidateId: 'c999' },
+    });
+    check('a comment pinned to an unknown candidate is refused', bogusPin.status === 400,
+      `${bogusPin.status}`);
+
+    const listed = await call('GET', `/v1/reviews/${review.id}/comments`, { key: viewerKey });
+    check('a viewer may read comments', listed.status === 200, `${listed.status}`);
+    check('the listing carries every comment', listed.body.data.length === 2,
+      String(listed.body.data.length));
+
+    // Authorship: someone else's note is not yours to delete, and the refusal
+    // is identical to a missing one so the API does not confirm it exists.
+    const notMine = await call('DELETE', `/v1/reviews/${review.id}/comments/${comment.id}`, { key: ownerKey });
+    check("another key cannot delete someone else's comment", notMine.status === 404,
+      `${notMine.status}`);
+
+    const asViewer = await call('POST', `/v1/reviews/${review.id}/comments`, {
+      key: viewerKey, body: { body: 'viewer note' },
+    });
+    check('a viewer cannot comment', asViewer.status === 403, `${asViewer.status}`);
+
+    const removed = await call('DELETE', `/v1/reviews/${review.id}/comments/${comment.id}`, {
+      key: analystKey,
+    });
+    check('the author can delete their comment', removed.status === 200, `${removed.status}`);
+    const afterDelete = await call('GET', `/v1/reviews/${review.id}/comments`, { key: ownerKey });
+    check('a deleted comment is gone',
+      !(afterDelete.body.data || []).some((m) => m.id === comment.id),
+      JSON.stringify((afterDelete.body.data || []).map((m) => m.id)));
+
+    // Bulk decisions. A selector is mandatory: an empty body must never decide
+    // anything, because "approve everything" is exactly the click a reviewer
+    // makes without reading.
+    const listener = review.candidates.find((c) => c.type === 'email');
+    check('a bulk review has an email candidate to select', Boolean(listener));
+
+    const noSelector = await call('POST', `/v1/reviews/${review.id}/decisions/bulk`, {
+      key: ownerKey, body: { decision: 'accepted' },
+    });
+    check('a bulk decision with no selector is refused', noSelector.status === 400,
+      `${noSelector.status}`);
+    check('the refusal names the missing selector',
+      /selector/i.test(noSelector.body?.error?.message || ''), noSelector.body?.error?.message);
+
+    const badDecision = await call('POST', `/v1/reviews/${review.id}/decisions/bulk`, {
+      key: ownerKey, body: { decision: 'approved', types: ['email'] },
+    });
+    check('an invalid bulk decision verb is refused', badDecision.status === 400,
+      `${badDecision.status}`);
+
+    // A selector that matches nothing is a client bug, not a success: reporting
+    // it as success would let a caller believe findings were handled.
+    const noMatch = await call('POST', `/v1/reviews/${review.id}/decisions/bulk`, {
+      key: ownerKey, body: { decision: 'rejected', types: ['ssn'] },
+    });
+    check('a selector matching nothing is refused', noMatch.status === 400, `${noMatch.status}`);
+
+    const byType = await call('POST', `/v1/reviews/${review.id}/decisions/bulk`, {
+      key: ownerKey, body: { decision: 'accepted', types: ['email'] },
+    });
+    check('a bulk decision by type is accepted', byType.status === 200,
+      `${byType.status} ${JSON.stringify(byType.body).slice(0, 200)}`);
+    const acceptedEmail = byType.body.data.candidates.filter((c) => c.type === 'email');
+    check('every email candidate is accepted',
+      acceptedEmail.every((c) => c.decision === 'accepted'),
+      JSON.stringify(acceptedEmail.map((c) => c.decision)));
+    check('the bulk decision is attributed to the caller',
+      acceptedEmail.every((c) => c.decidedBy === ownerKeyId),
+      JSON.stringify(acceptedEmail.map((c) => c.decidedBy)));
+    check('the bulk response never carries a literal',
+      !JSON.stringify(byType.body).includes(secret));
+
+    // Pending-only by default: a second bulk call over the same type must not
+    // count as a change, and must refuse rather than silently succeed.
+    const again = await call('POST', `/v1/reviews/${review.id}/decisions/bulk`, {
+      key: ownerKey, body: { decision: 'rejected', types: ['email'] },
+    });
+    check('a bulk call cannot re-decide settled candidates by default', again.status === 400,
+      `${again.status}`);
+
+    // Explicit opt-in re-decides them, and the attribution follows the new key.
+    const override = await call('POST', `/v1/reviews/${review.id}/decisions/bulk`, {
+      key: analystKey, body: { decision: 'rejected', types: ['email'], onlyPending: false },
+    });
+    check('onlyPending:false re-decides settled candidates', override.status === 200,
+      `${override.status}`);
+    check('the re-decision is attributed to the new caller',
+      override.body.data.candidates.filter((c) => c.type === 'email')
+        .every((c) => c.decidedBy === analystKeyId),
+      JSON.stringify(override.body.data.candidates.map((c) => c.decidedBy)));
+
+    // Explicit ids select precisely, and an unknown id is refused by name.
+    const byIds = await call('POST', `/v1/reviews/${review.id}/decisions/bulk`, {
+      key: ownerKey, body: { decision: 'accepted', candidateIds: [listener.id], onlyPending: false },
+    });
+    check('a bulk decision by id is accepted', byIds.status === 200, `${byIds.status}`);
+    check('only the named candidate changed',
+      byIds.body.data.candidates.find((c) => c.id === listener.id).decision === 'accepted',
+      JSON.stringify(byIds.body.data.candidates.map((c) => c.decision)));
+
+    const badId = await call('POST', `/v1/reviews/${review.id}/decisions/bulk`, {
+      key: ownerKey, body: { decision: 'accepted', candidateIds: ['c999'] },
+    });
+    check('an unknown candidate id in a bulk call is refused', badId.status === 400,
+      `${badId.status}`);
+
+    // Back to pending clears attribution, bulk included.
+    const reset = await call('POST', `/v1/reviews/${review.id}/decisions/bulk`, {
+      key: ownerKey, body: { decision: 'pending', types: ['email'], onlyPending: false },
+    });
+    check('a bulk revert to pending is accepted', reset.status === 200, `${reset.status}`);
+    check('a bulk revert clears attribution',
+      reset.body.data.candidates.filter((c) => c.type === 'email')
+        .every((c) => c.decidedBy === null && c.decidedAt === null),
+      JSON.stringify(reset.body.data.candidates.map((c) => c.decidedBy)));
+
+    // RBAC and tenancy on both surfaces.
+    const viewerBulk = await call('POST', `/v1/reviews/${review.id}/decisions/bulk`, {
+      key: viewerKey, body: { decision: 'accepted', types: ['email'] },
+    });
+    check('a viewer cannot bulk-decide', viewerBulk.status === 403, `${viewerBulk.status}`);
+
+    const tenantKey3 = mintKey();
+    const at5 = new Date().toISOString();
+    await store.mutate((state5) => {
+      state5.orgs['org_comment_tenant'] = {
+        id: 'org_comment_tenant', name: 'Comment Tenant', edition: ent.edition, createdAt: at5,
+      };
+      state5.keys[tenantKey3.id] = {
+        id: tenantKey3.id, orgId: 'org_comment_tenant', role: 'owner', label: 'comment-secondary',
+        salt: tenantKey3.salt, hash: tenantKey3.hash, createdAt: at5,
+      };
+      return true;
+    });
+    const crossComment = await call('POST', `/v1/reviews/${review.id}/comments`, {
+      key: tenantKey3.plaintext, body: { body: 'cross-tenant note' },
+    });
+    check('a second tenant cannot comment on this review', crossComment.status === 404,
+      `${crossComment.status}`);
+    const crossBulk = await call('POST', `/v1/reviews/${review.id}/decisions/bulk`, {
+      key: tenantKey3.plaintext, body: { decision: 'accepted', types: ['email'] },
+    });
+    check('a second tenant cannot bulk-decide this review', crossBulk.status === 404,
+      `${crossBulk.status}`);
+
+    // Applying a review with comments still works, and the comments survive as
+    // the record of why the decisions were made.
+    await call('POST', `/v1/reviews/${review.id}/decisions/bulk`, {
+      key: ownerKey, body: { decision: 'accepted', types: ['email'], onlyPending: false },
+    });
+    const applied = await call('POST', `/v1/reviews/${review.id}/apply`, { key: ownerKey });
+    check('a commented review still applies', applied.status === 202, `${applied.status}`);
+    const appliedReview = applied.body.data.review;
+    check('the applied review keeps its comments', appliedReview.comments.length === 1,
+      String(appliedReview.comments.length));
+    const lateComment = await call('POST', `/v1/reviews/${review.id}/comments`, {
+      key: ownerKey, body: { body: 'too late' },
+    });
+    check('an applied review accepts no further comments', lateComment.status === 409,
+      `${lateComment.status}`);
+    const lateBulk = await call('POST', `/v1/reviews/${review.id}/decisions/bulk`, {
+      key: ownerKey, body: { decision: 'accepted', types: ['email'] },
+    });
+    check('an applied review accepts no bulk decisions', lateBulk.status === 409,
+      `${lateBulk.status}`);
+    await queue.drain();
+
+    // The audit records both actions, and never the comment prose.
+    const finalAudit = await call('GET', '/v1/audit?limit=500', { key: ownerKey });
+    const finalActions = finalAudit.body.data.entries.map((e) => e.action);
+    check('the audit records comments and bulk decisions',
+      finalActions.includes('review.commented') && finalActions.includes('review.bulk_decided')
+      && finalActions.includes('review.comment_deleted'),
+      JSON.stringify([...new Set(finalActions)]));
+    check('the audit never carries comment prose',
+      !JSON.stringify(finalAudit.body).includes('Checked the invoice header'),
+      'comment text found in audit');
+    check('the audit never carries the reviewed value',
+      !JSON.stringify(finalAudit.body).includes(secret));
+  }
+
   console.log(`${passed} passed, ${problems} failed  — API contract`);
 } finally {
   await api.close().catch(() => {});
