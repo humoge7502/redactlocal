@@ -1,0 +1,123 @@
+# Continuous integration.
+#
+# What this workflow is for: proving the safety properties on every push, not
+# merely that the code parses. The suites below are the ones that would fail
+# if redaction regressed into cosmetic covering — engine invariants, the
+# adversarial fixture corpus, negative verification probes, image sampling,
+# the CLI exit contract, the seeded mutation fuzz, and the API tenancy/RBAC
+# contract.
+#
+# Three constraints shaped it:
+#
+#   - A single Node version would hide the runtime floor. pdfjs-dist 6.5.438
+#     declares `engines: node >=22.13.0 || >=24`, so 22 is the real floor and
+#     26 is what this project is developed on. Both are tested.
+#   - Windows is in the matrix because the CLI's exit contract and path
+#     handling are exercised by a Windows developer machine in practice, and a
+#     POSIX-only matrix would not notice a regression there.
+#   - `npm test` is the only entry point, so a developer running it locally
+#     exercises exactly what CI exercises. No suite is CI-only.
+
+name: ci
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: node ${{ matrix.node }} on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            node: '22'
+          - os: ubuntu-latest
+            node: '26'
+          - os: windows-latest
+            node: '26'
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+
+      # `npm ci` rather than `npm install`: lockfile drift should fail the
+      # build, not be silently resolved into a dependency tree nobody tested.
+      - run: npm ci --no-audit --no-fund
+
+      # The full suite. pdfjs-dist is installed (it is a dependency, not a dev
+      # convenience) because verification check 13 degrades to INCOMPLETE
+      # without it, and a CI run that silently verifies less would be worse
+      # than no run at all.
+      - run: npm test
+
+      # Fail loudly if a suite wrote a fixture into the tree. Generated PDFs
+      # must not become committed artefacts, and a non-empty diff here means a
+      # test left state behind.
+      - name: no stray generated files
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          git status --porcelain
+          test -z "$(git status --porcelain)" || { echo "::error::tests left files behind"; exit 1; }
+
+  image:
+    name: container build and health
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      # Build only. This workflow does not push or deploy: publishing an image
+      # is a release decision that needs a human, and CI holding registry
+      # credentials would be a standing path to production.
+      - name: build image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          load: true
+          tags: redactlocal:ci
+
+      - name: container answers /healthz
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run -d --name ci \
+            -e REDACTLOCAL_EDITION=enterprise \
+            -e REDACTLOCAL_ALLOW_REG=1 \
+            -p 8787:8787 redactlocal:ci
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8787/healthz > /tmp/health.json; then
+              cat /tmp/health.json
+              docker rm -f ci >/dev/null
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "::error::container never became healthy"
+          docker logs ci
+          docker rm -f ci >/dev/null
+          exit 1
+
+      # The suite must also pass inside the image, on the image's own Node and
+      # its own dependency tree. A green host run with a broken image is the
+      # failure this step catches.
+      - name: full suite inside the image
+        run: docker run --rm redactlocal:ci npm test

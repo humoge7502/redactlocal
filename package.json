@@ -4,6 +4,10 @@
   "private": true,
   "type": "module",
   "description": "Client-side PDF redaction that deletes text instead of covering it.",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.13.0"
+  },
   "bin": {
     "redactlocal": "bin/redactlocal.mjs"
   },

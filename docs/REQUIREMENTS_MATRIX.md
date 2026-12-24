@@ -52,9 +52,9 @@ has reviewed this code.
 | **Never mark unsupported structures as safely processed** | DELIVERED | DCT/JPX/CCITT/JBIG2 refused by name → `UNSUPPORTED`; encrypted → `EncryptedDocumentError` | — |
 | **Fail-closed bounds** | DELIVERED | `src/limits.js` enforced by lexer, filters, parser | — |
 | **Maintainability for a small team** | PARTIAL | Files mostly under 400 lines; module boundaries documented in `ARCHITECTURE.md` | The two live engine generations (§2.1) must be consolidated |
-| **LICENSE** | NOT DELIVERED | `README.md` says MIT; `package.json` has no `license` field | Add `LICENSE` and set `package.json` `license` |
-| **CI** | NOT DELIVERED | No `.github/workflows/` | CI workflow running `npm test` |
-| **Deployment** | NOT DELIVERED | No `Dockerfile`, no compose file, no published image | Packaging |
+| **LICENSE** | DELIVERED | `LICENSE` (MIT, 2026); `package.json` `"license": "MIT"` | — |
+| **CI** | PARTIAL | `.github/workflows/ci.yml`: `npm ci` + full `npm test` on Node 22/26 Linux and Node 26 Windows, a container build, a `/healthz` probe and the suite re-run inside the image. Every step passes locally; the workflow has never executed on GitHub (nothing has been pushed) | First real run on a pushed commit |
+| **Deployment** | PARTIAL | `Dockerfile` + `.dockerignore`: Node 26 Alpine, non-root `uid 1000`, `HEALTHCHECK` via `node -e fetch`, full install because check 13 needs `pdfjs-dist`. Built and verified locally: suite green inside the image, `/healthz` returns `{"status":"ok"}`, process runs as `uid=1000(node)` | No compose file, no published image, no self-hosted guide |
 | **Independent certification** | NOT DELIVERED — and must not be claimed | — | An actual third-party assessment |
 
 ## The 14 verification checks

@@ -14,7 +14,13 @@
 //    2  UNSUPPORTED   a structure in the document could not be handled safely
 //    3  INCOMPLETE    some check could not run; the output is not disproven
 //   64  usage error   bad arguments, missing input, unreadable file
-//   70  internal      a typed engine refusal or an unexpected crash
+//   65  bad data      the input is not a readable PDF (empty, truncated,
+//                     malformed, no header). Distinct from 64 on purpose: a
+//                     workflow that pointed at the wrong file should not look
+//                     like a workflow that called the tool wrongly.
+//   70  internal      an unexpected crash, or a verification report this
+//                     build cannot read. A typed engine refusal never lands
+//                     here; those map to 2 (UNSUPPORTED) or 65 by error code.
 //
 // Deliberately zero third-party dependencies. This process handles documents
 // whose whole purpose is to be confidential; every package it loaded would be

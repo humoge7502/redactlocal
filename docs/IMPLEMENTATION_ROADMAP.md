@@ -135,7 +135,13 @@ landed in the API instead, and the OCR adapter does not exist at all.
       typed, so an encrypted document or a refused filter exits `2` rather than
       being reported as a crash.
 - [ ] JS SDK. [ ] Python SDK. [ ] OpenAPI spec.
-- [ ] Deployment: `Dockerfile`, `docker-compose.yml`, self-hosted guide — none exist.
+- [x] Container image: `Dockerfile` + `.dockerignore`. Node 26 Alpine, non-root
+      (`uid 1000`), `HEALTHCHECK` using `node -e fetch` because the slim base has
+      no curl. It installs devDependencies on purpose — `src/verify/verify.js`
+      loads `pdfjs-dist` for check 13 and reports `INCOMPLETE` without it, so a
+      `--omit=dev` image would install cleanly and quietly verify less.
+      Verified locally: image builds, suite green inside it, `/healthz` answers.
+- [ ] `docker-compose.yml` and a self-hosted deployment guide.
 - [ ] Worked examples.
 
 ## Phase 7 — Commercialisation (PARTIAL)
@@ -154,13 +160,19 @@ landed in the API instead, and the OCR adapter does not exist at all.
       enterprise, API, contact, privacy, terms, disclosure, changelog).
 - [ ] Contribution guide, code of conduct, licence inventory, changelog,
       release process.
-- [ ] A `LICENSE` file. None exists; `package.json` declares no `license` field
-      and the only statement of terms is "MIT" in `README.md`. That claim needs
-      a real licence file before the repository is publicly redistributable.
+- [x] `LICENSE` (MIT, 2026) and `package.json` `"license": "MIT"`. The file now
+      backs the claim `README.md` was already making.
+- [ ] Licence inventory of the one dependency (`pdfjs-dist`) before any public
+      redistribution claim.
 
 ## Phase 9 — Reliability & release prep (NOT STARTED)
 - [ ] Reproducible benchmarks and resource-limit tests.
-- [ ] CI workflow. No `.github/workflows/` exists; the suite is run by hand.
+- [x] CI workflow: `.github/workflows/ci.yml`. `npm ci` plus the full `npm test`
+      on Node 22 and 26 (Linux) and 26 (Windows), a container build, a `/healthz`
+      probe against the running container, and the whole suite re-run inside the
+      image. Every command was executed locally and passes; the workflow itself
+      has never run on GitHub because nothing in this repository has been pushed.
+- [ ] First real CI run on a pushed commit.
 - [ ] Release and rollback instructions.
 - [ ] Compliance-readiness, commercial-readiness and acquisition-readiness docs.
 - [ ] Final requirements matrix (`| Requirement | Status | Evidence | Remaining work |`).

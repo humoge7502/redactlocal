@@ -1,0 +1,46 @@
+# Build context exclusions.
+#
+# Docker never reads .gitignore. Without this file `docker build .` would copy
+# the Windows-built node_modules/ into a Linux image (wrong platform for the
+# one dependency that matters), along with local data/, generated test PDFs
+# and — if present — a real .env holding credentials.
+#
+# Deliberately NOT excluded: test/ and docs/. The image ships the test suite so
+# an operator can run `docker run --rm <image> npm test` against the exact
+# build they are deploying.
+
+node_modules/
+
+# Runtime state written by server/index.mjs (REDACTLOCAL_DATA defaults here).
+data/
+
+# Generated test artefacts; the suites regenerate what they need.
+test/sample.pdf
+test/cli-*.pdf
+test/cli-report.json
+*.redacted.pdf
+/out/
+/tmp/
+.tmp/
+
+# Never bake credentials into a layer. A layer is readable by anyone who can
+# pull the image, even if a later layer deletes the file.
+.env
+.env.*
+*.pem
+*.key
+
+# VCS, editor and dev-harness noise.
+.git/
+.github/
+.claude/
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+*.swp
+
+# The build instructions themselves. `COPY . .` would otherwise scatter them
+# through the image.
+Dockerfile
+.dockerignore

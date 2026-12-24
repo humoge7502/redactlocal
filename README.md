@@ -14,6 +14,24 @@ python -m http.server 8123 --directory .
 
 There is no build step and no runtime dependency. The engine is plain ES modules.
 
+## Run the API
+
+The Enterprise API ships as a container image:
+
+```bash
+docker build -t redactlocal .
+docker run --rm -p 127.0.0.1:8787:8787 -e REDACTLOCAL_EDITION=enterprise redactlocal
+curl http://127.0.0.1:8787/healthz
+```
+
+The image installs devDependencies deliberately: verification check 13 (independent parser validation) loads `pdfjs-dist` and reports `INCOMPLETE` without it, so a `--omit=dev` image would install cleanly and verify less. It runs as `uid 1000`, and `HEALTHCHECK` probes `/healthz` with `node -e fetch` because the Alpine base has no curl.
+
+`REDACTLOCAL_HOST` is `0.0.0.0` inside the image so the published port is reachable at all; publish to `127.0.0.1` (as above) unless something in front of it terminates TLS and authenticates the network path. The base server binds loopback, refuses to sell the Community edition the API at all, and requires `REDACTLOCAL_ALLOW_REG=1` before a single organisation can be bootstrapped.
+
+## Continuous integration
+
+`.github/workflows/ci.yml` runs `npm ci` then the full `npm test` on Node 22 and 26 on Linux and Node 26 on Windows, builds the image, asserts `/healthz` answers, and re-runs the entire suite inside the image so a green host run cannot hide a broken container. It has not yet executed on GitHub: nothing in this repository has been pushed.
+
 ## How it works
 
 | Stage | File | What it does |
@@ -98,7 +116,9 @@ The full verified list is in [`docs/KNOWN_LIMITATIONS.md`](docs/KNOWN_LIMITATION
 
 ## Licence
 
-MIT.
+MIT. The terms are in [`LICENSE`](LICENSE) and declared in `package.json`.
+
+The one third-party dependency is `pdfjs-dist`, used by verification check 13 and by the test suites. It is not bundled into the browser page, which has no runtime dependency at all.
 
 ## A note on the repository's two engines
 
