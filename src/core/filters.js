@@ -2,7 +2,7 @@
 // plus PNG/TIFF predictors) and Flate encode. Every decoder enforces
 // LIMITS.maxDecompressedBytes so a decompression bomb fails closed.
 
-import { LIMITS, LimitExceededError } from '../limits.js';
+import { LIMITS, LimitExceededError, ParseError, UnsupportedStructureError } from '../limits.js';
 
 const TD = new TextDecoder('latin1');
 
@@ -29,7 +29,7 @@ export async function inflateBytes(bytes, limit = LIMITS.maxDecompressedBytes) {
           if (err3 instanceof LimitExceededError) throw err3;
         }
       }
-      throw new Error('FlateDecode failed: ' + (err2 && err2.message ? err2.message : err2));
+      throw new ParseError('FlateDecode failed: ' + (err2 && err2.message ? err2.message : err2));
     }
   }
 }
@@ -175,9 +175,11 @@ export async function decodeStream(stream, resolve) {
       return { imageCodec: fn, data };
     } else if (fn === 'Crypt') {
       const name = p && typeof p.get === 'function' ? p.get('Name') : null;
-      if (!(name && nameOf(name) === 'Identity')) throw new Error('Unsupported Crypt filter');
+      if (!(name && nameOf(name) === 'Identity')) {
+        throw new UnsupportedStructureError('Unsupported Crypt filter');
+      }
     } else {
-      throw new Error('Unsupported filter: ' + fn);
+      throw new UnsupportedStructureError('Unsupported filter: ' + fn);
     }
   }
   return data;

@@ -26,9 +26,9 @@ has reviewed this code.
 | **Community: search / discovery** | PARTIAL | CLI: literal, regex, rect, term-file, case folding. Page: literal terms only | Page parity; OCR |
 | **Community: manual redaction** | DELIVERED | CLI `--rect page:x,y,w,h`; page uses term selection | Page has no rectangle tool |
 | **Community: verification** | DELIVERED | Same verifier for page, CLI and API | — |
-| **Community: CLI** | DELIVERED | `bin/redactlocal.mjs`; `redact` / `verify` / `inspect`; documented exit codes; 40 contract assertions | — |
+| **Community: CLI** | DELIVERED | `bin/redactlocal.mjs`; `redact` / `verify` / `inspect`; documented exit codes `0`–`3`, `64`, `65`, `70`; 59 contract assertions | — |
 | **Community: docs** | PARTIAL | `README.md`, `docs/ARCHITECTURE.md`, `docs/THREAT_MODEL.md`, `docs/KNOWN_LIMITATIONS.md`, `docs/IMPLEMENTATION_ROADMAP.md`, `docs/INITIAL_AUDIT.md` | Contribution guide, code of conduct, changelog, release process |
-| **Community: reproducible tests** | DELIVERED | `npm test` → exit 0: 23 engine, 22 fixtures, 40 CLI, 63 API | Property-based and fuzz tests |
+| **Community: reproducible tests** | DELIVERED | `npm test` → exit 0: 23 engine, 22 fixtures, 59 CLI, 204 fuzz over 132 mutants, 63 API; the fuzz suite was RED 56/204 against the unfixed engine | Property-based tests over *generated* layouts. The fuzz suite covers corrupted input, not generated valid input |
 | **Adversarial synthetic PDF corpus** | DELIVERED | `test/helpers/fixtures.mjs`; 22 fixtures; 21 `VERIFIED`, `image-xobject` `INCOMPLETE` by design | Corpus target was ≥60; grow it |
 | **Synthetic fixtures, no real customer documents** | DELIVERED | Every fixture is built in memory by `src/pdf-builder.js` / `fixtures.mjs` | — |
 | **Enterprise: REST API** | DELIVERED | `server/api.mjs`; 18 routes; `63 passed` API contract | OpenAPI specification |

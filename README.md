@@ -65,7 +65,9 @@ node bin/redactlocal.mjs verify clean.pdf --term "Jane Doe"
 node bin/redactlocal.mjs inspect input.pdf
 ```
 
-Exit codes: `0` VERIFIED, `1` FAILED, `2` UNSUPPORTED, `3` INCOMPLETE, `64` usage, `70` internal. **On `FAILED` it writes no output PDF** — only the report — because a file that still contains the value it was meant to remove is not a deliverable.
+Exit codes: `0` VERIFIED, `1` FAILED, `2` UNSUPPORTED, `3` INCOMPLETE, `64` usage, `65` the input is not a readable PDF, `70` internal. **On `FAILED` it writes no output PDF** — only the report — because a file that still contains the value it was meant to remove is not a deliverable.
+
+The distinction between `65` and `70` is deliberate. A truncated download, a 0-byte file, or bytes that are not a PDF at all is an input problem, not a bug in the tool, and exits `65` (sysexits `EX_DATAERR`). An encrypted document or a structure this build refuses to handle exits `2`. `70` is reserved for the tool itself failing, and the fourteen verification checks are not bypassed to reach any of these — a refusal never becomes a `VERIFIED`.
 
 Selections can be a literal (`--term`, or `--term-file` for a list), a regular expression (`--pattern`), or a rectangle in PDF points (`--rect page:x,y,w,h`). `--ignore-case` folds case. `--json` and `--report` choose the report format; `--no-pdfjs` skips the independent-parser cross-check and the report then records it as not performed.
 
@@ -83,13 +85,13 @@ It is a pilot-grade service and says so. The store is a single JSON file, there 
 - Encrypted PDFs are rejected rather than guessed at. There is no password option.
 - JPEG, JPEG2000, CCITT and JBIG2 image regions cannot be edited by the dependency-free core. Those report `UNSUPPORTED` by name — never a fill and never a drawn rectangle.
 - Font subsetting is preserved; the glyph is deleted and replaced by its own advance in kerning, not re-encoded as a space.
-- Extremely malformed PDFs (broken xref, no trailer) fail with a clear error rather than producing a corrupt output file.
+- Extremely malformed PDFs (broken xref, no trailer, truncated mid-object, or not a PDF at all) fail with a clear typed error and exit `65` rather than producing a corrupt output file or reporting an internal crash.
 
 The full verified list is in [`docs/KNOWN_LIMITATIONS.md`](docs/KNOWN_LIMITATIONS.md). Architecture is in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md), the adversary model in [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md), and what is and is not built in [`docs/IMPLEMENTATION_ROADMAP.md`](docs/IMPLEMENTATION_ROADMAP.md).
 
 ## Tests
 
-`test/engine.test.mjs` builds PDFs in memory (`src/pdf-builder.js`), redacts them, re-parses the output, and asserts on extracted text and raw bytes. `test/security.test.mjs` and `test/full-pipeline.mjs` run the 22-fixture adversarial corpus from `test/helpers/fixtures.mjs`. `test/cli.test.mjs` spawns the real binary. `test/api.test.mjs` starts a real server on a loopback port. `test/browser-test.html` runs the engine suite in a browser.
+`test/engine.test.mjs` builds PDFs in memory (`src/pdf-builder.js`), redacts them, re-parses the output, and asserts on extracted text and raw bytes. `test/security.test.mjs` and `test/full-pipeline.mjs` run the 22-fixture adversarial corpus from `test/helpers/fixtures.mjs`. `test/cli.test.mjs` spawns the real binary. `test/fuzz.test.mjs` mutates those fixtures with a seeded generator and holds the engine to two properties under arbitrary corruption: a corrupted input never verifies while a declared secret survives in its output, and every failure is a typed refusal rather than a bare crash. `test/api.test.mjs` starts a real server on a loopback port. `test/browser-test.html` runs the engine suite in a browser.
 
 ## Licence
 

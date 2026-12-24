@@ -15,7 +15,7 @@ import {
 } from './objects.js';
 import { Lexer, indexOfBytes, indexOfUint8 } from './lexer.js';
 import { decodeStream, decodeStreamSync } from './filters.js';
-import { LIMITS, EncryptedDocumentError, LimitExceededError, checkLimit } from '../limits.js';
+import { LIMITS, EncryptedDocumentError, LimitExceededError, ParseError, checkLimit } from '../limits.js';
 
 const ENC = new TextEncoder();
 const freeze = (s) => ENC.encode(s);
@@ -122,9 +122,12 @@ export function readDocument(buf, opts = {}) {
   const doc = new PDFDocument();
 
   // Reject non-PDF inputs early (allow leading junk within the first 1024 bytes).
+  // A typed ParseError, not a bare Error: the CLI maps `code` to an exit status,
+  // and an untyped throw from a malformed input is indistinguishable from the
+  // tool itself crashing (70) rather than a client-side refusal to parse.
   const headerAt = indexOfBytes(buf, '%PDF-', 0);
   if (headerAt < 0 || headerAt > 1024) {
-    throw new Error('Not a PDF: missing %PDF- header');
+    throw new ParseError('Not a PDF: missing %PDF- header');
   }
 
   // --- 1. Locate startxref near EOF.

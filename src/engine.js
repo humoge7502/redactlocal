@@ -31,7 +31,7 @@ import { sanitizeDocument } from './redact/sanitize.js';
 import { redactPageImages, redactInlineImages } from './redact/images.js';
 import { writePDF } from './core/writer.js';
 import { verifyBytes } from './verify/verify.js';
-import { LIMITS, LimitExceededError } from './limits.js';
+import { LIMITS, LimitExceededError, ParseError } from './limits.js';
 
 function rectsIntersect(a, b) {
   return a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
@@ -168,7 +168,10 @@ async function applySourceBytes(doc, page, source, bytes) {
 function sweepReachable(doc, infoNum) {
   const root = doc.root;
   if (!isRef(root) || !doc.objects.has(root.num)) {
-    throw new Error('Document catalog is missing; refusing to write');
+    // A typed refusal, not a bare Error. This fires on a malformed input whose
+    // catalog could not be resolved, which is a client-side parse failure —
+    // not the tool crashing — and the CLI's exit status must say so.
+    throw new ParseError('Document catalog is missing; refusing to write');
   }
   const reachable = new Set([root.num]);
   const pending = [root.num];

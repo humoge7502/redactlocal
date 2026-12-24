@@ -62,10 +62,22 @@ planned and that shortfall is tracked under Phase 2, not papered over.
   rotated, render modes, images, inline images).
 - [x] Unit, integration and contract tests — `test/engine.test.mjs` (23),
   `test/security.test.mjs` + `test/full-pipeline.mjs` (corpus),
-  `test/cli.test.mjs` (40), `test/api.test.mjs` (63), `test/browser-test.html`.
+  `test/cli.test.mjs` (59), `test/fuzz.test.mjs` (204 over 132 mutants),
+  `test/api.test.mjs` (63), `test/browser-test.html`.
 - [x] Differential test against `pdfjs-dist` (devDependency; CLI and API only).
-- [ ] Property-based tests (random layouts/terms → invariants).
-- [ ] Fuzz test (mutated bytes never crash unhandled; never claim `VERIFIED`).
+- [x] Fuzz test — `test/fuzz.test.mjs`. A seeded LCG (no `Math.random`, no
+  clock) mutates every fixture three ways — random byte overwrites, truncation,
+  splat — for 132 deterministic mutants, and asserts two properties: no
+  corrupted input ever reports `VERIFIED` while a declared secret survives in
+  its output, and every failure is a `RedactLocalError` with a code rather than
+  a bare `Error`. The second property is not hypothetical. A scratch probe over
+  200 mutations once found 119 of them dying untyped, which made the CLI exit
+  `70` ("internal error") for a malformed download; the suite was then run
+  against the unfixed engine and failed 56 of 204 assertions at exactly the two
+  throw sites the fix retyped, before passing 204/204 once restored.
+- [ ] Property-based tests over *generated* layouts and terms (random page
+  geometry, font metrics, term placement → invariants). The fuzz suite covers
+  corrupted input, not generated valid input; these are different properties.
 - [ ] Grow the corpus past 60 cases.
 - [ ] `docs/SECURITY_TESTING.md`, `docs/SECURITY_TEST_RESULTS.md` — not written.
 
@@ -108,7 +120,11 @@ landed in the API instead, and the OCR adapter does not exist at all.
 
 ## Phase 6 — Developer platform (PARTIAL)
 - [x] CLI — `bin/redactlocal.mjs`, `redact` / `verify` / `inspect`, flags for
-      terms, patterns, rectangles, case folding, JSON or text reports, exit codes.
+      terms, patterns, rectangles, case folding, JSON or text reports, and
+      exit codes that distinguish a verdict (`0`–`3`) from a usage error (`64`),
+      malformed input (`65`) and an internal failure (`70`). Engine refusals are
+      typed, so an encrypted document or a refused filter exits `2` rather than
+      being reported as a crash.
 - [ ] JS SDK. [ ] Python SDK. [ ] OpenAPI spec.
 - [ ] Deployment: `Dockerfile`, `docker-compose.yml`, self-hosted guide — none exist.
 - [ ] Worked examples.

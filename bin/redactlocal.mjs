@@ -29,7 +29,7 @@ import process from 'node:process';
 import { redactDocument, analyseDocument } from '../src/engine.js';
 import { verifyBytes, STATUS } from '../src/verify/verify.js';
 import { validateReport, renderReportText, documentIdentifier } from '../src/verify/report.js';
-import { LIMITS, RedactLocalError } from '../src/limits.js';
+import { LIMITS, LimitExceededError, ParseError, RedactLocalError } from '../src/limits.js';
 import { ENGINE_VERSION } from '../src/version.js';
 
 const EXIT = Object.freeze({
@@ -38,7 +38,27 @@ const EXIT = Object.freeze({
   UNSUPPORTED: 2,
   INCOMPLETE: 3,
   USAGE: 64,
+  DATAERR: 65,
   INTERNAL: 70,
+});
+
+/**
+ * Map an engine error code to the exit status that describes it.
+ *
+ * Before this table existed, every RedactLocalError — an encrypted document, a
+ * file that is not a PDF at all, a filter the engine refuses by name — exited
+ * 70, the code reserved for the tool itself crashing. That collapses three
+ * different outcomes into the least useful one: the user is told to report a
+ * bug when the correct answer is "this file cannot be processed, and here is
+ * why". A fuzz run over mutated bytes is what surfaced it.
+ */
+const ERROR_EXIT = Object.freeze({
+  ENCRYPTED: 2,          // a structure we decline to handle, not a crash
+  UNSUPPORTED: 2,        // same
+  LIMIT_EXCEEDED: 2,     // the document exceeds a ceiling this build enforces
+  PARSE_ERROR: 65,       // the input is malformed; sysexits EX_DATAERR
+  REPORT_INVALID: 70,    // our own verifier produced an inconsistent report
+  VERIFICATION_FAILED: 70,
 });
 
 const USAGE = `RedactLocal ${ENGINE_VERSION} — local PDF redaction that deletes content.
@@ -78,7 +98,8 @@ Common:
   -V, --version            Print the engine version.
 
 Exit codes:
-  0 VERIFIED   1 FAILED   2 UNSUPPORTED   3 INCOMPLETE   64 usage   70 internal
+  0 VERIFIED   1 FAILED   2 UNSUPPORTED   3 INCOMPLETE
+  64 usage     65 the input is not a readable PDF     70 internal
 
 On FAILED, the PDF is NOT written. A file that still contains the value it was
 supposed to remove is not a deliverable; only the report is written.
@@ -98,6 +119,13 @@ function fail(message) {
  *
  * The size is checked before the read allocation so an oversized file cannot
  * exhaust memory on the way to being rejected.
+ *
+ * Only "cannot open this path" is a usage error. An empty file and an
+ * oversized file are conditions of the *input data*, and they exit through the
+ * engine's own code path: a 0-byte file is a file that cannot be parsed
+ * (EX_DATAERR, 65), and one past the ceiling is a limit this build enforces
+ * (UNSUPPORTED, 2). Reporting either as a usage error told the caller their
+ * command line was wrong when the command line was fine.
  */
 async function readBytes(path) {
   let info;
@@ -107,9 +135,13 @@ async function readBytes(path) {
     fail(`cannot read ${path}: no such file or not accessible`);
   }
   if (!info.isFile()) fail(`${path} is not a regular file`);
-  if (info.size === 0) fail(`${path} is empty`);
+  if (info.size === 0) {
+    throw new ParseError(`${path} is empty; there is no PDF to read`);
+  }
   if (info.size > LIMITS.maxInputBytes) {
-    fail(`${path} is ${info.size} bytes, above the ${LIMITS.maxInputBytes}-byte limit`);
+    throw new LimitExceededError(
+      `${path} is ${info.size} bytes, above the ${LIMITS.maxInputBytes}-byte limit`,
+    );
   }
   const buf = await readFile(path);
   return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
@@ -445,9 +477,13 @@ async function main(argv) {
     }
     // Typed engine refusals are expected outcomes, not crashes. An encrypted
     // document is declined deliberately; a stack trace would suggest a defect.
+    // The exit status carries which kind of refusal it was, so a caller can
+    // tell "this file is unreadable" from "this build cannot handle it" from
+    // "the tool broke".
     if (err instanceof RedactLocalError) {
       process.stderr.write(`error: ${err.message}\nNo output was written.\n`);
-      return EXIT.INTERNAL;
+      const mapped = ERROR_EXIT[err.code];
+      return mapped === undefined ? EXIT.INTERNAL : mapped;
     }
     process.stderr.write(`internal error: ${err && err.message ? err.message : String(err)}\n`);
     return EXIT.INTERNAL;

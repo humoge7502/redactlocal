@@ -16,12 +16,14 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { access } from 'node:fs/promises';
 
-import { basicText, imageXObject, buildDoc, serializeDoc } from './helpers/fixtures.mjs';
+import { basicText, imageXObject, encryptedDoc, buildDoc, serializeDoc } from './helpers/fixtures.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const CLI = join(HERE, '..', 'bin', 'redactlocal.mjs');
 
-const EXIT = { VERIFIED: 0, FAILED: 1, UNSUPPORTED: 2, INCOMPLETE: 3, USAGE: 64 };
+const EXIT = {
+  VERIFIED: 0, FAILED: 1, UNSUPPORTED: 2, INCOMPLETE: 3, USAGE: 64, DATAERR: 65,
+};
 
 let problems = 0;
 let passed = 0;
@@ -207,6 +209,48 @@ try {
       '-t', 'super-secret-value']);
     check('an error does not echo the term', !r.err.includes('super-secret-value'));
     check('an error does not echo the term on stdout', !r.out.includes('super-secret-value'));
+  }
+
+  // ---- 9. A file that is not a readable PDF is a data error, not a crash.
+  //
+  // These four inputs each fail for a different reason and each must arrive at
+  // exit 65. Before the engine threw typed errors, every one of them reached
+  // the catch-all and exited 70 — the status reserved for the tool itself
+  // breaking — so a user with a truncated download was told to file a bug
+  // report. 65 is sysexits EX_DATAERR: the input is malformed.
+  {
+    const cases = [
+      ['empty file', Buffer.alloc(0)],
+      ['plain text', Buffer.from('this is not a PDF at all, just some prose\n')],
+      ['header only', Buffer.from('%PDF-1.7\n')],
+      ['truncated mid-xref', text.bytes.subarray(0, Math.floor(text.bytes.length * 0.6))],
+    ];
+    for (const [label, bytes] of cases) {
+      const badPath = join(dir, `notpf-${label.replace(/\W+/g, '-')}.pdf`);
+      await writeFile(badPath, bytes);
+      const badOut = join(dir, `notpdf-out-${label.replace(/\W+/g, '-')}.pdf`);
+      const r = run(['redact', badPath, '--out', badOut, '-t', secret]);
+      check(`${label} exits DATAERR`, r.code === EXIT.DATAERR, `exit ${r.code}: ${r.err.trim()}`);
+      check(`${label} writes no output`, !(await exists(badOut)));
+      check(`${label} reports an error, not a stack trace`, /^error: /.test(r.err), r.err.trim());
+      check(`${label} does not leak the term`, !r.err.includes(secret) && !r.out.includes(secret));
+    }
+  }
+
+  // ---- 10. An encrypted document is declined by name, not treated as a crash.
+  //
+  // The engine refuses encrypted input deliberately — the redaction cannot be
+  // verified without the plaintext. That is an unsupported structure (2), not
+  // an internal failure (70), and the message must say what to do next.
+  {
+    const enc = encryptedDoc();
+    const encPath = join(dir, 'encrypted.pdf');
+    const encOut = join(dir, 'encrypted-out.pdf');
+    await writeFile(encPath, enc.bytes);
+    const r = run(['redact', encPath, '--out', encOut, '-t', enc.secrets[0]]);
+    check('an encrypted document exits UNSUPPORTED', r.code === EXIT.UNSUPPORTED, `exit ${r.code}`);
+    check('an encrypted document is declined by name', /encrypted/i.test(r.err), r.err.trim());
+    check('an encrypted document writes no output', !(await exists(encOut)));
   }
 
   console.log(`${passed} passed, ${problems} failed  — CLI contract`);
