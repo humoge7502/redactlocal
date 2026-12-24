@@ -859,6 +859,153 @@ export function createApi({
     return { status: 202, body: successEnvelope({ review: publicReview(store.state.reviews[review.id]), job: publicJob(store.state.jobs[job.id]) }) };
   });
 
+  // ---- batch redaction ----------------------------------------------------
+  //
+  // `GET /v1/capabilities` advertises `batchMaxFiles` on Enterprise, and until
+  // this route existed that number described nothing: every endpoint took one
+  // document. config/editions.mjs states the rule — a customer who believes
+  // batch processing is on and receives one-at-a-time output has been misled by
+  // omission — so the capability and the endpoint are kept in the same build.
+  //
+  // The contract is deliberately all-or-nothing. Every document id is resolved
+  // for this tenant and the whole quota is checked BEFORE a single job is
+  // enqueued. A batch that enqueued three of five jobs and then refused would
+  // bill for work nobody asked to run alone, and would tell the caller which
+  // id in a foreign workspace does not exist.
+
+  function batchId() {
+    return `bat_${randomBytes(12).toString('base64url')}`;
+  }
+
+  function ownedBatch(id, orgId) {
+    const batch = store.state.batches[id];
+    if (!batch || batch.orgId !== orgId) throw notFound('No such batch');
+    return batch;
+  }
+
+  /** Batch shape safe to return: job statuses, never the selection. */
+  function publicBatch(batch) {
+    const jobs = batch.jobIds
+      .map((id) => store.state.jobs[id])
+      .filter(Boolean)
+      .map(publicJob);
+    return {
+      id: batch.id,
+      status: batch.status,
+      createdAt: batch.createdAt,
+      updatedAt: batch.updatedAt,
+      counts: {
+        total: batch.jobIds.length,
+        succeeded: jobs.filter((j) => j.status === 'succeeded').length,
+        failed: jobs.filter((j) => j.status === 'failed').length,
+        refused: jobs.filter((j) => j.status === 'refused').length,
+        pending: jobs.filter((j) => j.status === 'queued' || j.status === 'running').length,
+      },
+      jobs,
+    };
+  }
+
+  /**
+   * Derive a batch's status from its children rather than storing it twice.
+   * A stored status can drift from the jobs it describes; a computed one
+   * cannot.
+   */
+  function batchStatus(jobIds) {
+    const jobs = jobIds.map((id) => store.state.jobs[id]).filter(Boolean);
+    if (jobs.some((j) => j.status === 'queued' || j.status === 'running')) return 'running';
+    if (jobs.some((j) => j.status === 'failed' || j.status === 'refused')) return 'partial';
+    return 'complete';
+  }
+
+  route('POST', /^\/v1\/batches$/, async (ctx) => {
+    const caller = requireCaller(ctx.req);
+    requirePermission(caller, PERMISSION.DOCUMENT_WRITE);
+    requireFeature(FEATURES.BATCH);
+    checkRate(caller.keyRecord.id);
+
+    const body = await readJSON(ctx.req);
+    if (!Array.isArray(body.documentIds)) {
+      throw badRequest('documentIds must be an array of document ids');
+    }
+    if (body.documentIds.length === 0) {
+      throw badRequest('documentIds must contain at least one document id');
+    }
+    if (body.documentIds.length > entitlements.batchMaxFiles) {
+      throw badRequest(
+        `This edition accepts at most ${entitlements.batchMaxFiles} documents per batch; `
+        + `the request contained ${body.documentIds.length}`,
+      );
+    }
+    for (const id of body.documentIds) {
+      if (typeof id !== 'string' || !HASH.test(id)) {
+        throw badRequest('every documentId must be the id returned by POST /v1/documents');
+      }
+    }
+
+    const selection = parseSelection(body);
+
+    // Resolve every id for this tenant first. A miss is a 404 that names no id
+    // and no index, and it aborts before any job exists.
+    for (const id of body.documentIds) ownedDocument(id, caller.org.id);
+
+    // Check the whole batch's quota up front. assertQuota already refuses
+    // batch-of-N against one remaining slot as a unit; doing it here means a
+    // quota refusal also leaves no partial batch behind.
+    const at = now();
+    const period = periodFor(at);
+    try {
+      assertQuota(store.state, caller.org.id, period, body.documentIds.length,
+        entitlements.includedRedactionsPerMonth);
+    } catch (err) {
+      throw quotaWrapped(err) || err;
+    }
+
+    const jobs = [];
+    for (const documentId of body.documentIds) {
+      jobs.push(await enqueueRedaction(caller, documentId, selection, at, period));
+    }
+
+    const id = batchId();
+    const batch = {
+      id,
+      orgId: caller.org.id,
+      createdAt: at,
+      updatedAt: at,
+      jobIds: jobs.map((j) => j.id),
+    };
+
+    await store.mutate((state) => {
+      state.batches[id] = batch;
+      recordUsage(state, caller.org.id, period, { documents: jobs.length });
+      audit.append({
+        at, actorId: caller.keyRecord.id, orgId: caller.org.id, action: 'batch.enqueued',
+        target: id, outcome: 'success',
+        meta: {
+          documents: jobs.length,
+          terms: selection.terms.length,
+          patterns: selection.patterns.length,
+          rects: selection.rects.length,
+        },
+      });
+      return true;
+    });
+
+    return {
+      status: 202,
+      body: successEnvelope({ ...publicBatch(store.state.batches[id]), status: batchStatus(batch.jobIds) }),
+    };
+  });
+
+  route('GET', /^\/v1\/batches\/([^/]+)$/, async (ctx) => {
+    const caller = requireCaller(ctx.req);
+    requirePermission(caller, PERMISSION.DOCUMENT_READ);
+    requireFeature(FEATURES.BATCH);
+    const batch = ownedBatch(ctx.params[0], caller.org.id);
+    return {
+      body: successEnvelope({ ...publicBatch(batch), status: batchStatus(batch.jobIds) }),
+    };
+  });
+
   // ---- audit / usage / pricing / billing ----------------------------------
   route('GET', /^\/v1\/audit$/, async (ctx) => {
     const caller = requireCaller(ctx.req);

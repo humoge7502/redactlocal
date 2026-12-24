@@ -116,6 +116,16 @@ landed in the API instead, and the OCR adapter does not exist at all.
       memory only, and refuses with 409 if any candidate no longer matches. An
       applied review is immutable. `review.created`, `review.decided` and
       `review.apply` are audited; the literals never are.
+- [x] Batch redaction — `POST /v1/batches` and `GET /v1/batches/:id`, backed by
+      a `batches` collection in `server/store.mjs`. The contract is
+      all-or-nothing: every document id is resolved for the caller's tenant and
+      the whole batch's quota is checked before a single job is enqueued, so a
+      refused batch leaves no job and no batch record behind. Batch status is
+      derived from its child jobs rather than stored a second time, so it cannot
+      drift from them. Size is capped by `entitlements.batchMaxFiles`, the same
+      number `GET /v1/capabilities` was already advertising — before this route
+      existed that number described nothing.
+- [ ] Batch cancel and retry; a per-batch report bundle.
 - [ ] Reviewer assignment, a review queue, reviewer comments and bulk
       decisions. The record shows what was decided, not who was asked.
 - [ ] Session authentication. API keys only.

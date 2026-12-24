@@ -29,6 +29,7 @@ function emptyState() {
     usage: {},
     idempotency: {},
     reviews: {},
+    batches: {},
   };
 }
 

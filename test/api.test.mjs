@@ -545,6 +545,121 @@ try {
       !JSON.stringify(audit.body).includes(secret));
   }
 
+  // ---- 18. Batch: the advertised entitlement actually exists.
+  //
+  // `/v1/capabilities` reports `batchMaxFiles: 200` on Enterprise while no
+  // endpoint accepted more than one document — a feature sold by the
+  // capability document and absent from the API. These assertions are the
+  // contract: all-or-nothing pre-flight (nothing enqueued if any document is
+  // not owned), the full quota checked before work starts, and a batch that
+  // reports its children honestly.
+  {
+    const up1 = await call('POST', '/v1/documents', { key: ownerKey, raw: Buffer.from(text.bytes) });
+    const up2 = await call('POST', '/v1/documents', { key: ownerKey, raw: Buffer.from(text.bytes) });
+    check('batch documents upload', up1.status === 201 && up2.status === 201,
+      `${up1.status} ${up2.status}`);
+
+    const jobsBefore = Object.keys(store.state.jobs).length;
+    const empty = await call('POST', '/v1/batches', {
+      key: ownerKey, body: { documentIds: [], terms: [secret] },
+    });
+    check('an empty batch is refused', empty.status === 400, `${empty.status}`);
+
+    const notArray = await call('POST', '/v1/batches', {
+      key: ownerKey, body: { documentIds: documentId, terms: [secret] },
+    });
+    check('a non-array documentIds is refused', notArray.status === 400, `${notArray.status}`);
+
+    const tooMany = await call('POST', '/v1/batches', {
+      key: ownerKey,
+      body: { documentIds: Array.from({ length: ent.batchMaxFiles + 1 }, () => documentId), terms: [secret] },
+    });
+    check('a batch above batchMaxFiles is refused', tooMany.status === 400,
+      `${tooMany.status} ${JSON.stringify(tooMany.body).slice(0, 200)}`);
+    check('the too-many refusal names the limit',
+      /200/.test(tooMany.body?.error?.message || ''), tooMany.body?.error?.message);
+    check('a refused batch created no jobs',
+      Object.keys(store.state.jobs).length === jobsBefore,
+      `${Object.keys(store.state.jobs).length} vs ${jobsBefore}`);
+
+    // A batch containing one document the caller does not own must enqueue
+    // nothing at all: a partly-run batch is a silent leak of which id failed
+    // and an uneven charge for the ones that did run.
+    const unknownIds = await call('POST', '/v1/batches', {
+      key: ownerKey,
+      body: { documentIds: [documentId, 'f'.repeat(64)], terms: [secret] },
+    });
+    check('a batch with an unowned document is refused', unknownIds.status === 404,
+      `${unknownIds.status} ${JSON.stringify(unknownIds.body).slice(0, 200)}`);
+    check('the unowned id is not echoed',
+      !JSON.stringify(unknownIds.body).includes('f'.repeat(64)),
+      JSON.stringify(unknownIds.body).slice(0, 200));
+    check('a refused cross-tenant batch enqueued nothing',
+      Object.keys(store.state.jobs).length === jobsBefore,
+      `${Object.keys(store.state.jobs).length} vs ${jobsBefore}`);
+
+    const created = await call('POST', '/v1/batches', {
+      key: ownerKey,
+      body: { documentIds: [documentId, documentId], terms: [secret] },
+    });
+    check('a batch is created', created.status === 202,
+      `${created.status} ${JSON.stringify(created.body).slice(0, 200)}`);
+    const batch = created.body?.data;
+    check('the batch carries an id', typeof batch?.id === 'string' && batch.id.startsWith('bat_'),
+      JSON.stringify(batch?.id));
+    check('the batch reports its two jobs', Array.isArray(batch?.jobs) && batch.jobs.length === 2,
+      JSON.stringify(batch?.jobs?.length));
+    check('the batch never echoes the literal',
+      !JSON.stringify(created.body).includes(secret));
+    check('the batch response does not carry the selection',
+      !JSON.stringify(created.body).includes('terms'));
+
+    // Same bytes → same document id; the batch should still be a batch of two
+    // entries, and both jobs must finish VERIFIED.
+    await queue.drain();
+    const fetched = await call('GET', `/v1/batches/${batch.id}`, { key: ownerKey });
+    check('a batch can be fetched', fetched.status === 200, `${fetched.status}`);
+    check('every batch job succeeded',
+      fetched.body.data.jobs.every((j) => j.status === 'succeeded'),
+      JSON.stringify(fetched.body.data.jobs.map((j) => j.status)));
+    check('every batch job is VERIFIED',
+      fetched.body.data.jobs.every((j) => j.report?.status === 'VERIFIED'),
+      JSON.stringify(fetched.body.data.jobs.map((j) => j.report?.status)));
+
+    const seen = await call('GET', `/v1/batches/${batch.id}`, { key: ownerKey });
+    const outputs = seen.body.data.jobs.map((j) => j.result?.outputId).filter(Boolean);
+    check('the batch produced outputs', outputs.length === 2, JSON.stringify(outputs));
+
+    // RBAC and tenancy.
+    const asViewer = await call('POST', '/v1/batches', {
+      key: viewerKey, body: { documentIds: [documentId], terms: [secret] },
+    });
+    check('a viewer cannot create a batch', asViewer.status === 403, `${asViewer.status}`);
+    const tenantKey2 = mintKey();
+    const at3 = new Date().toISOString();
+    await store.mutate((state2) => {
+      state2.orgs['org_batch_tenant'] = {
+        id: 'org_batch_tenant', name: 'Batch Tenant', edition: ent.edition, createdAt: at3,
+      };
+      state2.keys[tenantKey2.id] = {
+        id: tenantKey2.id, orgId: 'org_batch_tenant', role: 'owner', label: 'batch-secondary',
+        salt: tenantKey2.salt, hash: tenantKey2.hash, createdAt: at3,
+      };
+      return true;
+    });
+    const cross = await call('GET', `/v1/batches/${batch.id}`, { key: tenantKey2.plaintext });
+    check('a second tenant cannot read the batch', cross.status === 404, `${cross.status}`);
+    check('the batch 404 does not confirm existence',
+      !JSON.stringify(cross.body).includes(batch.id), JSON.stringify(cross.body).slice(0, 160));
+
+    const audit = await call('GET', '/v1/audit?limit=500', { key: ownerKey });
+    const actions = audit.body.data.entries.map((e) => e.action);
+    check('the audit records the batch', actions.includes('batch.enqueued'),
+      JSON.stringify([...new Set(actions)]));
+    check('the audit never contains the batch literal',
+      !JSON.stringify(audit.body).includes(secret));
+  }
+
   console.log(`${passed} passed, ${problems} failed  — API contract`);
 } finally {
   await api.close().catch(() => {});
