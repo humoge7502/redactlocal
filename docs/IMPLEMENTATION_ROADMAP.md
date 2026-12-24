@@ -126,14 +126,28 @@ landed in the API instead, and the OCR adapter does not exist at all.
       number `GET /v1/capabilities` was already advertising — before this route
       existed that number described nothing.
 - [ ] Batch cancel and retry; a per-batch report bundle.
-- [ ] Reviewer assignment, a review queue, reviewer comments and bulk
-      decisions. The record shows what was decided, not who was asked.
+- [x] Reviewer assignment, a review queue, reviewer comments and bulk
+      decisions — `POST /v1/reviews/:id/assign` (unassign by sending `null`;
+      assignees must be a live key in the same organisation), `GET /v1/reviews`
+      with `mine=1`, `unassigned=1` and `assignedTo=<keyId>` oldliest-first;
+      `POST/GET/DELETE /v1/reviews/:id/comments` (author-only deletion,
+      non-author reported as 404); `POST /v1/reviews/:id/decisions/bulk` with
+      an explicit selector (`types`, `confidence` or `candidateIds`) and
+      `onlyPending` defaulting to true, refusing a selector that matches
+      nothing. Covered by the "reviewer comments and bulk decisions" block of
+      `test/api.test.mjs` and both SDK suites.
 - [ ] Session authentication. API keys only.
 - [ ] Retention enforcement — `retentionDays` is an entitlement field no code reads.
 - [ ] Document deletion endpoint. `DELETE` exists for API keys only.
 - [ ] Metrics endpoint.
 - [ ] Per-job timeouts, per-IP rate limits, shared rate-limit counter.
-- [ ] OpenAPI specification and generated reference.
+- [x] OpenAPI 3.1 specification — `openapi/spec.json`, 26 paths / 29 operations
+      matching the live router, full request/response schemas and the 15-code
+      error vocabulary. `test/openapi.test.mjs` compares the document with
+      `createApi().routes` in both directions and pins the `ErrorCode`, `Role`,
+      `DetectorType` and `VerificationStatus` enums to the modules that own
+      them (proven non-vacuous by three injected drifts). No generated HTML
+      reference yet.
 - [ ] Durable storage beyond a single-node JSON file (see
       `docs/KNOWN_LIMITATIONS.md` §16–17).
 
@@ -144,7 +158,15 @@ landed in the API instead, and the OCR adapter does not exist at all.
       malformed input (`65`) and an internal failure (`70`). Engine refusals are
       typed, so an encrypted document or a refused filter exits `2` rather than
       being reported as a crash.
-- [ ] JS SDK. [ ] Python SDK. [ ] OpenAPI spec.
+- [x] JS SDK — `sdk/javascript/redact-local.js`, zero-dependency ESM on `fetch`,
+      covering all 29 operations; typed `RedactLocalError` carrying the
+      server's code, status and request id. `sdk/javascript/test.mjs` drives it
+      against a real server on an ephemeral loopback port (92 assertions).
+- [x] Python SDK — `sdk/python/redact_local/client.py`, zero-dependency on
+      `urllib`; mirrors the JS surface. `sdk/python/test_client.py` spawns a
+      real Node server (`test_server.mjs`) and drives the client against it
+      (89 assertions).
+- [x] OpenAPI spec — see Phase 5; `openapi/spec.json` + `test/openapi.test.mjs`.
 - [x] Container image: `Dockerfile` + `.dockerignore`. Node 26 Alpine, non-root
       (`uid 1000`), `HEALTHCHECK` using `node -e fetch` because the slim base has
       no curl. It installs devDependencies on purpose — `src/verify/verify.js`
@@ -152,7 +174,10 @@ landed in the API instead, and the OCR adapter does not exist at all.
       `--omit=dev` image would install cleanly and quietly verify less.
       Verified locally: image builds, suite green inside it, `/healthz` answers.
 - [ ] `docker-compose.yml` and a self-hosted deployment guide.
-- [ ] Worked examples.
+- [x] Worked examples — `examples/javascript-walkthrough.mjs` and
+      `examples/python-walkthrough.py` (each starts the real server and runs the
+      full flow, verified locally), plus a curl walkthrough and error-code table
+      in `examples/README.md`.
 
 ## Phase 7 — Commercialisation (PARTIAL)
 - [x] `config/editions.mjs` entitlements (`community`, `enterprise`), metering,
