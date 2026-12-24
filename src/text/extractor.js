@@ -420,13 +420,15 @@ async function executeContent(ctx, frame) {
       }
       case 'BI': {
         // Inline image: record its byte span, dictionary and placement so the
-        // image pass can overwrite the samples in place. The span comes from
-        // the tokenizer, which already found ID and EI.
+        // image pass can overwrite the samples in place. Both candidate ends
+        // come from the tokenizer — see the note there on why the boundary is
+        // ambiguous once samples are zero-filled.
         const dict = args[0];
         const dataStart = typeof args[1] === 'number' ? args[1] : -1;
         const dataEnd = typeof args[2] === 'number' ? args[2] : -1;
+        const dataEndFull = typeof args[3] === 'number' ? args[3] : dataEnd;
         src.inlineImages = src.inlineImages || [];
-        src.inlineImages.push({ opIndex: oi, dict, ctm: gs.ctm.slice(), dataStart, dataEnd });
+        src.inlineImages.push({ opIndex: oi, dict, ctm: gs.ctm.slice(), dataStart, dataEnd, dataEndFull });
         ctx.imageOccurrences.push({
           kind: 'inline',
           sourceIndex: frame.sourceIndex,
@@ -435,6 +437,7 @@ async function executeContent(ctx, frame) {
           ctm: gs.ctm.slice(),
           dataStart,
           dataEnd,
+          dataEndFull,
           ref: null,
         });
         break;

@@ -312,10 +312,23 @@ export function incrementalUpdate() {
 
 /** Image XObject and an inline image, plus a caption. */
 export function imageXObject() {
-  const b = buildDoc([{ content:
+  // The inline image's samples are raw bytes and must NOT travel through a JS
+  // string: buildDoc encodes string content as UTF-8, which widens 0x80 to
+  // c2 80 and 0xff to c3 bf. That silently produced a 6-byte payload for an
+  // image declaring 2x2 samples at 8 bpc, so the stream was malformed and the
+  // inline destruction path could never be exercised. Assemble it as bytes.
+  const head = ENC.encode(
     'q 100 0 0 100 60 600 cm /Im1 Do Q\n' +
     'BT /F1 12 Tf 72 700 Td (Caption text) Tj ET\n' +
-    'q 50 0 0 50 300 600 cm BI /W 2 /H 2 /BPC 8 /CS /G ID \x00\x40\x80\xff EI Q\n' }]);
+    'q 50 0 0 50 300 600 cm BI /W 2 /H 2 /BPC 8 /CS /G ID ');
+  const samples = Uint8Array.from([0x00, 0x40, 0x80, 0xff]);
+  const tail = ENC.encode(' EI Q\n');
+  const content = new Uint8Array(head.length + samples.length + tail.length);
+  content.set(head, 0);
+  content.set(samples, head.length);
+  content.set(tail, head.length + samples.length);
+
+  const b = buildDoc([{ content }]);
   const raw = new Uint8Array(16).fill(0x40);
   const imgNum = b.next++;
   b.objects.set(imgNum, { gen: 0, value: stream(raw, [

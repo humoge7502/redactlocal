@@ -439,7 +439,16 @@ export async function verifyBytes(bytes, opts = {}) {
         `${inv.imageXObjects.length} image object(s) present; no image redaction was requested`);
     }
   } else {
-    const unsupportedCodecs = imageRedactions.filter((r) => r.codec && r.codec !== 'raw');
+    // 'raw' and 'inline' are the two paths whose samples are overwritten in
+    // place and then read back to confirm the fill, so a record from either is
+    // genuinely byte-verified. Every other codec name means the region sits in
+    // compressed pixel data that was refused, which is a limitation rather than
+    // a pass. src/engine.js applies the same two-codec exemption when it
+    // decides which image records to surface as limitations.
+    const BYTE_VERIFIABLE_CODECS = new Set(['raw', 'inline']);
+    const unsupportedCodecs = imageRedactions.filter(
+      (r) => r.codec && !BYTE_VERIFIABLE_CODECS.has(r.codec),
+    );
     const unconfirmed = imageRedactions.filter((r) => r.fillConfirmed !== true);
     if (unconfirmed.length) {
       record('image-region', STATUS.FAILED, `${unconfirmed.length} image region(s) were not confirmed overwritten`);

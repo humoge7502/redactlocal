@@ -92,16 +92,39 @@ export function parseContentStream(src) {
         const end = skipInlineImage(src, lex.pos);
         // The redactor must overwrite the sample bytes in place, so the span of
         // the data between ID and EI is recorded alongside the dictionary.
-        // EI is the two bytes immediately before `end`; trailing whitespace
-        // between the last sample and EI is not part of the data.
-        let dataEnd = Math.max(0, end - 2);
+        //
+        // The boundary is genuinely ambiguous. 0x00 is whitespace to this
+        // tokenizer AND a legal DeviceGray sample value, so a zero-filled
+        // (already destroyed) image is byte-for-byte indistinguishable from one
+        // padded with whitespace. Trimming backwards from EI therefore collapses
+        // the span of exactly the images that were just redacted — after which
+        // neither this engine nor any other reader can find the samples again.
+        //
+        // The declared geometry settles it: an unfiltered inline image carries
+        // exactly ceil(width * components * bpc / 8) * height sample bytes. That
+        // count is accepted only when everything between it and EI is
+        // whitespace, so a wrong or hostile declaration cannot make the span
+        // overrun the delimiter. Whitespace trimming stays as the fallback for
+        // images whose size cannot be computed from the dictionary (filtered
+        // data, unmodelled colour space, absent BitsPerComponent).
+        const dataEndFull = Math.max(0, end - 2);
+        let dataEnd = dataEndFull;
         while (dataEnd > start && isWsByte(src[dataEnd - 1])) dataEnd--;
         const idIdx = findIdKeyword(src, lex.pos);
         let dataStart = -1;
         if (idIdx >= 0) {
           dataStart = isWsByte(src[idIdx + 2]) ? idIdx + 3 : idIdx + 2;
         }
-        ops.push({ op: 'BI', args: [dict, dataStart, dataEnd], start, end });
+        const declared = declaredSampleBytes(dict);
+        if (declared !== null && dataStart >= 0 && end < src.length) {
+          const exact = dataStart + declared;
+          let clean = exact <= dataEndFull;
+          for (let p = exact; clean && p < dataEndFull; p++) {
+            if (!isWsByte(src[p])) clean = false;
+          }
+          if (clean) dataEnd = exact;
+        }
+        ops.push({ op: 'BI', args: [dict, dataStart, dataEnd, dataEndFull], start, end });
         lex.pos = end;
         args = [];
         opStart = -1;
@@ -162,6 +185,72 @@ function findIdKeyword(src, from) {
     }
   }
   return -1;
+}
+
+/**
+ * Component count for a device or ICCBased colour space, or 0 when this
+ * tokenizer cannot model it. Indexed, Separation, DeviceN and Lab have no
+ * fixed component count derivable from the dictionary alone, so an inline
+ * image using one keeps the whitespace-trimmed span instead of a guessed one.
+ */
+function deviceComponents(cs) {
+  if (isName(cs)) {
+    switch (cs.name) {
+      case 'G': case 'DeviceGray': case 'CalGray': return 1;
+      case 'RGB': case 'DeviceRGB': case 'CalRGB': return 3;
+      case 'CMYK': case 'DeviceCMYK': return 4;
+      default: return 0;
+    }
+  }
+  if (Array.isArray(cs) && cs.length > 1 && isName(cs[0]) && cs[0].name === 'ICCBased') {
+    const icc = cs[1];
+    if (isDict(icc)) {
+      const n = icc.get('N');
+      if (n === 1 || n === 3 || n === 4) return n;
+    }
+  }
+  return 0;
+}
+
+/**
+ * Sample-data length declared by an unfiltered inline image dictionary.
+ *
+ * Inline image dictionaries are always direct (the spec forbids indirect
+ * references inside them), so this needs no document and no resolution pass.
+ * Returns null whenever the length cannot be known from the dictionary: a
+ * filter chain means the bytes between ID and EI are encoded data, not raw
+ * samples, and an unmodelled colour space means the component count is not
+ * derivable here.
+ */
+function declaredSampleBytes(dict) {
+  if (!dict) return null;
+
+  const filter = dict.get('F') !== undefined ? dict.get('F') : dict.get('Filter');
+  if (filter !== undefined && filter !== null) {
+    if (!Array.isArray(filter) || filter.length > 0) return null;
+  }
+
+  const isMask = dict.get('IM') === true || dict.get('ImageMask') === true;
+
+  const width = dict.get('W') !== undefined ? dict.get('W') : dict.get('Width');
+  const height = dict.get('H') !== undefined ? dict.get('H') : dict.get('Height');
+  if (!Number.isInteger(width) || !Number.isInteger(height) || width <= 0 || height <= 0) {
+    return null;
+  }
+
+  const bpc = isMask ? 1 : (dict.get('BPC') !== undefined ? dict.get('BPC') : dict.get('BitsPerComponent'));
+  if (![1, 2, 4, 8, 16].includes(bpc)) return null;
+
+  let components;
+  if (isMask) {
+    components = 1;
+  } else {
+    const cs = dict.get('CS') !== undefined ? dict.get('CS') : dict.get('ColorSpace');
+    components = deviceComponents(cs);
+    if (components === 0) return null;
+  }
+
+  return Math.ceil((width * components * bpc) / 8) * height;
 }
 
 /** Text of a PDFString operand using latin1 (one byte per char). */

@@ -397,8 +397,18 @@ export function redactInlineImages(doc, bytes, occurrences, rects) {
     }
 
     const start = occ.dataStart;
-    const end = occ.dataEnd;
-    if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end <= start || end > bytes.length) {
+    // Two candidate ends come from the tokenizer. 0x00 is a legal sample value
+    // AND whitespace to the content lexer, so a zero-filled (already destroyed)
+    // image is indistinguishable from a padded one by trimming alone. Pick the
+    // candidate whose length matches the declared geometry — that is the only
+    // signal that actually knows where the samples end.
+    const candidates = [];
+    if (Number.isInteger(occ.dataEnd)) candidates.push(occ.dataEnd);
+    if (Number.isInteger(occ.dataEndFull) && occ.dataEndFull !== occ.dataEnd) {
+      candidates.push(occ.dataEndFull);
+    }
+
+    if (!Number.isInteger(start) || start < 0 || start > bytes.length || candidates.length === 0) {
       records.push({
         codec: 'inline-unlocated',
         fillConfirmed: false,
@@ -408,7 +418,8 @@ export function redactInlineImages(doc, bytes, occurrences, rects) {
       continue;
     }
 
-    if (end - start !== info.expected) {
+    const end = candidates.find((c) => c > start && c <= bytes.length && c - start === info.expected);
+    if (end === undefined) {
       records.push({
         codec: 'inline-size-mismatch',
         fillConfirmed: false,
