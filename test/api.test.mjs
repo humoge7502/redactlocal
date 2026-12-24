@@ -660,6 +660,188 @@ try {
       !JSON.stringify(audit.body).includes(secret));
   }
 
+  // ---- 19. Reviewer assignment: the record says who was asked, not only
+  // what was decided.
+  //
+  // Block 17 proves the workflow records a decision; it never proved the
+  // record could say whose desk the review was on. Assignment is by API key
+  // id because a key is the only identity in this system that can
+  // authenticate — an assignment to a free-text name could never be checked
+  // against anything, and a queue built on it would be a queue nobody is
+  // accountable for.
+  {
+    // Key ids come from the listing rather than being threaded through the
+    // earlier blocks: that is the same view an operator has, and it proves the
+    // id the API accepts is the id the API publishes.
+    const keyList = await call('GET', '/v1/keys', { key: ownerKey });
+    const idFor = (role) => keyList.body.data.find((k) => k.role === role)?.id;
+    const ownerKeyId = idFor('owner');
+    const analystKeyId = idFor('analyst');
+    check('the key listing publishes ids that can be assigned to',
+      typeof ownerKeyId === 'string' && typeof analystKeyId === 'string',
+      JSON.stringify({ ownerKeyId, analystKeyId }));
+
+    const created = await call('POST', '/v1/reviews', { key: ownerKey, body: { documentId } });
+    check('an assignment review is created', created.status === 201, `${created.status}`);
+    const review = created.body.data;
+    check('a new review starts unassigned',
+      review.assignedTo === null && review.assignedBy === null && review.assignedAt === null,
+      JSON.stringify({ to: review.assignedTo, by: review.assignedBy }));
+
+    const noField = await call('POST', `/v1/reviews/${review.id}/assign`, { key: ownerKey, body: {} });
+    check('assignment without assignedTo is refused', noField.status === 400, `${noField.status}`);
+    check('the refusal explains how to unassign',
+      /null/i.test(noField.body?.error?.message || ''), noField.body?.error?.message);
+
+    const bogusKey = await call('POST', `/v1/reviews/${review.id}/assign`, {
+      key: ownerKey, body: { assignedTo: 'not-a-key' },
+    });
+    check('assignment to an unknown key is refused', bogusKey.status === 400, `${bogusKey.status}`);
+
+    const assigned = await call('POST', `/v1/reviews/${review.id}/assign`, {
+      key: ownerKey, body: { assignedTo: analystKeyId },
+    });
+    check('a review can be assigned to a key', assigned.status === 200,
+      `${assigned.status} ${JSON.stringify(assigned.body).slice(0, 200)}`);
+    check('the review reports its assignee', assigned.body.data.assignedTo === analystKeyId,
+      JSON.stringify(assigned.body.data.assignedTo));
+    check('the review reports who assigned it', assigned.body.data.assignedBy === ownerKeyId,
+      JSON.stringify(assigned.body.data.assignedBy));
+    check('the assignment is timestamped', typeof assigned.body.data.assignedAt === 'string',
+      JSON.stringify(assigned.body.data.assignedAt));
+    check('assignment never carries the reviewed value',
+      !JSON.stringify(assigned.body).includes(secret));
+
+    // The queue. Unfiltered, this is a list; the queue is what makes an
+    // assignment actionable.
+    const mine = await call('GET', '/v1/reviews?mine=1', { key: analystKey });
+    check('the assignee finds the review in their own queue',
+      (mine.body.data || []).some((r) => r.id === review.id),
+      JSON.stringify((mine.body.data || []).map((r) => r.id)));
+    const others = await call('GET', '/v1/reviews?mine=1', { key: adminKey });
+    check("another reviewer's queue does not contain it",
+      !(others.body.data || []).some((r) => r.id === review.id),
+      JSON.stringify((others.body.data || []).map((r) => r.id)));
+    const byAssignee = await call('GET', `/v1/reviews?assignedTo=${analystKeyId}`, { key: ownerKey });
+    check("a lead can read one reviewer's load",
+      (byAssignee.body.data || []).length > 0
+      && (byAssignee.body.data || []).every((r) => r.assignedTo === analystKeyId),
+      JSON.stringify((byAssignee.body.data || []).map((r) => r.assignedTo)));
+    const pool = await call('GET', '/v1/reviews?unassigned=1', { key: ownerKey });
+    check('the unassigned queue excludes assigned work',
+      !(pool.body.data || []).some((r) => r.id === review.id),
+      JSON.stringify((pool.body.data || []).map((r) => r.id)));
+
+    const browse = await call('GET', '/v1/reviews?limit=200', { key: ownerKey });
+    const stamps = (browse.body.data || []).map((r) => r.createdAt);
+    check('the queue is ordered oldest-first',
+      stamps.every((s, i) => i === 0 || stamps[i - 1] <= s), JSON.stringify(stamps));
+
+    // Decision attribution: the deciding key is recorded on the candidate, so
+    // "who rejected this" is a field rather than an audit scan.
+    const candidate = review.candidates[0];
+    const decided = await call('POST', `/v1/reviews/${review.id}/decisions`, {
+      key: analystKey, body: { decisions: [{ candidateId: candidate.id, decision: 'rejected' }] },
+    });
+    const decidedCandidate = decided.body.data.candidates.find((c) => c.id === candidate.id);
+    check('a decision records the deciding key', decidedCandidate.decidedBy === analystKeyId,
+      JSON.stringify(decidedCandidate.decidedBy));
+    check('a decision is timestamped', typeof decidedCandidate.decidedAt === 'string');
+    check('the review lists the keys that decided',
+      (decided.body.data.decidedBy || []).includes(analystKeyId),
+      JSON.stringify(decided.body.data.decidedBy));
+
+    const reverted = await call('POST', `/v1/reviews/${review.id}/decisions`, {
+      key: analystKey, body: { decisions: [{ candidateId: candidate.id, decision: 'pending' }] },
+    });
+    const revertedCandidate = reverted.body.data.candidates.find((c) => c.id === candidate.id);
+    check('reverting to pending clears the attribution',
+      revertedCandidate.decidedBy === null && revertedCandidate.decidedAt === null,
+      JSON.stringify({ by: revertedCandidate.decidedBy, at: revertedCandidate.decidedAt }));
+    check('a reverted decision leaves nobody in decidedBy',
+      !(reverted.body.data.decidedBy || []).includes(analystKeyId),
+      JSON.stringify(reverted.body.data.decidedBy));
+
+    // A revoked key is not someone work can be given to.
+    const spare = await call('POST', '/v1/keys', { key: ownerKey, body: { role: 'analyst', label: 'spare' } });
+    const spareId = spare.body.data.id;
+    const revoked = await call('DELETE', `/v1/keys/${spareId}`, { key: ownerKey });
+    check('a spare key can be revoked', revoked.status === 200, `${revoked.status}`);
+    const toRevoked = await call('POST', `/v1/reviews/${review.id}/assign`, {
+      key: ownerKey, body: { assignedTo: spareId },
+    });
+    check('a revoked key cannot be assigned', toRevoked.status === 400, `${toRevoked.status}`);
+    check('the refusal names revocation', /revoked/i.test(toRevoked.body?.error?.message || ''),
+      toRevoked.body?.error?.message);
+
+    // RBAC and tenancy.
+    const asViewer = await call('POST', `/v1/reviews/${review.id}/assign`, {
+      key: viewerKey, body: { assignedTo: analystKeyId },
+    });
+    check('a viewer cannot assign work', asViewer.status === 403, `${asViewer.status}`);
+
+    const tenantKey = mintKey();
+    const at4 = new Date().toISOString();
+    await store.mutate((state4) => {
+      state4.orgs['org_assign_tenant'] = {
+        id: 'org_assign_tenant', name: 'Assign Tenant', edition: ent.edition, createdAt: at4,
+      };
+      state4.keys[tenantKey.id] = {
+        id: tenantKey.id, orgId: 'org_assign_tenant', role: 'owner', label: 'assign-secondary',
+        salt: tenantKey.salt, hash: tenantKey.hash, createdAt: at4,
+      };
+      return true;
+    });
+    const crossAssign = await call('POST', `/v1/reviews/${review.id}/assign`, {
+      key: tenantKey.plaintext, body: { assignedTo: ownerKeyId },
+    });
+    check('a second tenant cannot assign this review', crossAssign.status === 404,
+      `${crossAssign.status}`);
+    const toForeign = await call('POST', `/v1/reviews/${review.id}/assign`, {
+      key: ownerKey, body: { assignedTo: tenantKey.id },
+    });
+    check("a review cannot be assigned to another tenant's key", toForeign.status === 400,
+      `${toForeign.status}`);
+    check('the foreign-assignee refusal does not confirm the key exists',
+      !JSON.stringify(toForeign.body).includes(tenantKey.id),
+      JSON.stringify(toForeign.body).slice(0, 200));
+
+    // An applied review is finished work; handing it to someone new would
+    // imply there is still something to do.
+    const appliedList = await call('GET', '/v1/reviews?status=applied&limit=200', { key: ownerKey });
+    const appliedRow = (appliedList.body.data || [])[0];
+    check('an applied review exists to test immutability', Boolean(appliedRow));
+    if (appliedRow) {
+      const assignApplied = await call('POST', `/v1/reviews/${appliedRow.id}/assign`, {
+        key: ownerKey, body: { assignedTo: analystKeyId },
+      });
+      check('an applied review cannot be reassigned', assignApplied.status === 409,
+        `${assignApplied.status}`);
+    }
+
+    // Unassigning returns the review to the pool and clears the trail, so a
+    // review nobody owns does not still name an owner.
+    const cleared = await call('POST', `/v1/reviews/${review.id}/assign`, {
+      key: ownerKey, body: { assignedTo: null },
+    });
+    check('a review can be returned to the pool', cleared.status === 200, `${cleared.status}`);
+    check('unassigning clears the assignee and its trail',
+      cleared.body.data.assignedTo === null && cleared.body.data.assignedBy === null
+      && cleared.body.data.assignedAt === null,
+      JSON.stringify({ to: cleared.body.data.assignedTo, by: cleared.body.data.assignedBy }));
+    const poolAfter = await call('GET', '/v1/reviews?unassigned=1', { key: ownerKey });
+    check('the returned review is back in the unassigned pool',
+      (poolAfter.body.data || []).some((r) => r.id === review.id),
+      JSON.stringify((poolAfter.body.data || []).map((r) => r.id)));
+
+    const finalAudit = await call('GET', '/v1/audit?limit=500', { key: ownerKey });
+    const finalActions = finalAudit.body.data.entries.map((e) => e.action);
+    check('the audit records the assignment', finalActions.includes('review.assigned'),
+      JSON.stringify([...new Set(finalActions)]));
+    check('the audit never contains the reviewed value',
+      !JSON.stringify(finalAudit.body).includes(secret));
+  }
+
   console.log(`${passed} passed, ${problems} failed  — API contract`);
 } finally {
   await api.close().catch(() => {});

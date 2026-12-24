@@ -213,6 +213,12 @@ function publicJob(job) {
 function publicReview(review) {
   const accepted = review.candidates.filter((c) => c.decision === 'accepted').length;
   const rejected = review.candidates.filter((c) => c.decision === 'rejected').length;
+  // Distinct keys that actually decided something. Kept separate from
+  // `assignedTo` on purpose: the gap this closes is that a review recorded
+  // *what* was decided but not *who* was asked, and "asked" and "answered"
+  // are two different facts. Collapsing them would let an unopened review
+  // look like a reviewed one.
+  const decidedBy = [...new Set(review.candidates.map((c) => c.decidedBy).filter(Boolean))];
   return {
     id: review.id,
     documentId: review.documentId,
@@ -222,6 +228,13 @@ function publicReview(review) {
     updatedAt: review.updatedAt,
     appliedJobId: review.appliedJobId ?? null,
     appliedAt: review.appliedAt ?? null,
+    // Assignment is by API key id. A key is the only identity in this system
+    // that can authenticate, so an assignment to anything else could never be
+    // checked — it would be a name with no verifiable holder.
+    assignedTo: review.assignedTo ?? null,
+    assignedBy: review.assignedBy ?? null,
+    assignedAt: review.assignedAt ?? null,
+    decidedBy,
     counts: {
       total: review.candidates.length,
       accepted,
@@ -237,6 +250,8 @@ function publicReview(review) {
       start: c.start,
       end: c.end,
       decision: c.decision,
+      decidedBy: c.decidedBy ?? null,
+      decidedAt: c.decidedAt ?? null,
     })),
   };
 }
@@ -704,6 +719,12 @@ export function createApi({
       updatedAt: at,
       appliedJobId: null,
       appliedAt: null,
+      // Assignment is empty at creation. A review that is nobody's job is a
+      // review that can sit unrecorded, so the queue is what makes the
+      // difference between "unassigned" and "assigned" visible.
+      assignedTo: null,
+      assignedBy: null,
+      assignedAt: null,
       candidates: found.findings.map((f, i) => ({
         id: `c${i}`,
         type: f.type,
@@ -713,6 +734,8 @@ export function createApi({
         start: f.start,
         end: f.end,
         decision: 'pending',
+        decidedBy: null,
+        decidedAt: null,
       })),
     };
 
@@ -735,14 +758,34 @@ export function createApi({
     requireFeature(FEATURES.REVIEW_WORKFLOW);
     const limit = Math.min(Math.max(Number(ctx.url.searchParams.get('limit')) || 50, 1), 200);
     const status = ctx.url.searchParams.get('status');
-    const mine = Object.values(store.state.reviews)
+    // The queue is the point of assignment: without a filter it is a list, and
+    // a reviewer still has to read every row to find their own work. `mine=1`
+    // is the shortcut the UI uses; `assignedTo=<id>` exists so a lead can look
+    // at one reviewer's load, and `unassigned=1` for work nobody owns yet.
+    const assignedTo = ctx.url.searchParams.get('assignedTo');
+    const unassigned = ctx.url.searchParams.get('unassigned') === '1';
+    const mine = ctx.url.searchParams.get('mine') === '1';
+
+    const rows = Object.values(store.state.reviews)
       .filter((r) => r.orgId === caller.org.id && (!status || r.status === status))
-      .sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1));
+      .filter((r) => {
+        if (unassigned) return !r.assignedTo;
+        const who = mine ? caller.keyRecord.id : assignedTo;
+        return !who || r.assignedTo === who;
+      })
+      // The queue is ordered oldest-first, unlike the browse list. Work that
+      // has waited longest is the work that most needs doing.
+      .sort((a, b) => (a.createdAt < b.createdAt ? -1 : 1));
+
     return {
-      body: successEnvelope(mine.slice(0, limit).map((r) => ({
+      body: successEnvelope(rows.slice(0, limit).map((r) => ({
         id: r.id, documentId: r.documentId, status: r.status,
         createdAt: r.createdAt, updatedAt: r.updatedAt, appliedJobId: r.appliedJobId ?? null,
-      })), { total: mine.length, limit }),
+        assignedTo: r.assignedTo ?? null,
+        assignedAt: r.assignedAt ?? null,
+        pending: r.candidates.filter((c) => c.decision === 'pending').length,
+        total: r.candidates.length,
+      })), { total: rows.length, limit }),
     };
   });
 
@@ -786,6 +829,14 @@ export function createApi({
         if (!candidate) throw badRequest(`no candidate ${JSON.stringify(d.candidateId)} in this review`);
         if (candidate.decision !== d.decision) {
           candidate.decision = d.decision;
+          // Attribute the decision to the key that made it, and stamp when.
+          // `actorId` already records this in the audit chain, but the audit is
+          // a log: answering "who rejected this candidate" meant scanning it.
+          // Storing it on the candidate makes the review self-describing.
+          // Reverting a decision to pending clears the attribution rather than
+          // leaving it claiming a decision nobody currently stands behind.
+          candidate.decidedBy = d.decision === 'pending' ? null : caller.keyRecord.id;
+          candidate.decidedAt = d.decision === 'pending' ? null : at;
           changed++;
         }
       }
@@ -798,6 +849,79 @@ export function createApi({
     });
 
     return { body: successEnvelope(publicReview(applied)) };
+  });
+
+  // ---- reviewer assignment ------------------------------------------------
+  //
+  // The review record used to answer "what was decided" but not "who was
+  // asked". Those are different facts, and the second is the one that makes a
+  // review a piece of work rather than a note. Assignment is to an API key id
+  // because a key is the only identity in this system that can authenticate:
+  // an assignment to a free-text name could never be checked against anything,
+  // and a queue built on it would be a queue nobody is accountable for.
+  //
+  // Unassigning is a real operation, not a deletion: a review that was taken
+  // off someone's desk and put back in the pool has a different history from
+  // one that was never handed out, and the audit records which happened.
+
+  function assignableKey(id, orgId) {
+    const key = store.state.keys[id];
+    // A key from another tenant is a 400, not a 404. The caller controls the
+    // body, so there is nothing to conceal here — and a 404 would suggest the
+    // review is missing when what is missing is the assignee.
+    if (!key || key.orgId !== orgId) {
+      throw badRequest('assignedTo must be the id of an API key in this organisation');
+    }
+    if (key.revokedAt) {
+      throw badRequest('that key is revoked; assign to a live key or leave the review unassigned');
+    }
+    return key;
+  }
+
+  route('POST', /^\/v1\/reviews\/([^/]+)\/assign$/, async (ctx) => {
+    const caller = requireCaller(ctx.req);
+    requireReviewFeature(caller);
+
+    const review = ownedReview(ctx.params[0], caller.org.id);
+    if (review.status !== 'open') {
+      throw new ApiError('conflict', `This review is ${review.status}; it can no longer be assigned`);
+    }
+
+    const body = await readJSON(ctx.req);
+    if (!Object.prototype.hasOwnProperty.call(body, 'assignedTo')) {
+      throw badRequest('assignedTo is required; send null to return the review to the unassigned queue');
+    }
+    // `null` is unassign; a string is a key id. Anything else is a client bug
+    // worth naming rather than coercing.
+    if (body.assignedTo !== null && typeof body.assignedTo !== 'string') {
+      throw badRequest('assignedTo must be an API key id or null');
+    }
+    if (body.assignedTo !== null) assignableKey(body.assignedTo, caller.org.id);
+
+    const at = now();
+    const updated = await store.mutate((state) => {
+      const target = state.reviews[review.id];
+      if (!target) throw notFound('No such review');
+      if (target.status !== 'open') {
+        throw new ApiError('conflict', 'This review is no longer open');
+      }
+      const previous = target.assignedTo ?? null;
+      target.assignedTo = body.assignedTo;
+      target.assignedBy = body.assignedTo === null ? null : caller.keyRecord.id;
+      target.assignedAt = body.assignedTo === null ? null : at;
+      target.updatedAt = at;
+      audit.append({
+        at, actorId: caller.keyRecord.id, orgId: caller.org.id, action: 'review.assigned',
+        target: target.id, outcome: 'success',
+        // The assignee is a key id, which is not secret — it appears in
+        // GET /v1/keys and in every audit entry as actorId. The review's
+        // content is not touched here at all.
+        meta: { assignedTo: body.assignedTo, previous },
+      });
+      return target;
+    });
+
+    return { body: successEnvelope(publicReview(updated)) };
   });
 
   route('POST', /^\/v1\/reviews\/([^/]+)\/apply$/, async (ctx) => {
