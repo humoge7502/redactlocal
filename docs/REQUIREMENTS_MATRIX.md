@@ -1,0 +1,89 @@
+# RedactLocal — Requirements Matrix
+
+**Baseline:** `b95bdc3` · **Engine:** 0.2.0 · **Generated:** 2026-12-24
+
+Every requirement from the master brief, its real status, the artefact that
+proves it, and what remains. Statuses are only `DELIVERED`, `PARTIAL` or
+`NOT DELIVERED`. A requirement is never `DELIVERED` because code exists: it is
+`DELIVERED` when a test or a read of the shipped file demonstrates the behaviour.
+
+Nothing in this table is an independent security certification. No third party
+has reviewed this code.
+
+| Requirement | Status | Evidence | Remaining work |
+| --- | --- | --- | --- |
+| **Stage: Discover** | PARTIAL | `server/pii.mjs` `discoverPii` / `DETECTOR_TYPES`; `POST /v1/discoveries`; CLI `--term`, `--pattern`, `--term-file`, `--rect`; page term search | OCR does not exist; the page has no region selection, regex or case toggle; no allow/deny lists |
+| **Stage: Review** | NOT DELIVERED | Discovery returns masked candidates only (`server/pii.mjs:181` `maskValue`) | No persisted review state, no approve/reject gate, no review UI or endpoint |
+| **Stage: Apply** | DELIVERED | `src/engine.js` `redactDocument`; `src/redact/text-edit.js:197` single `[...] TJ` rewrite | — |
+| **Stage: Reconstruct** | DELIVERED | `src/core/writer.js`; reachability sweep from catalog only; output has no `/Prev`, no `/Encrypt` | — |
+| **Stage: Verify** | DELIVERED | `src/verify/verify.js`, `src/verify/report.js`, `src/verify/status.js` | — |
+| **Stage: Export** | DELIVERED | CLI writes PDF + report; page downloads both; on `FAILED` no PDF is written | — |
+| **14-check verification framework** | DELIVERED | `src/verify/verify.js` implements all fourteen; see check table below | Independent-parser check is Node-only (reported as not performed when skipped) |
+| **Distinguish performed from not performed** | DELIVERED | `verify.js:441` and `:485` treat an absent `ocrPerformed` as *not run*, never as a pass | — |
+| **Report fields** (document id, timestamp, engine version, policy version, executed/passed/failed, unsupported, warnings, status) | DELIVERED | `src/verify/report.js` `buildReport` + `validateReport`; `src/version.js` is the single source for engine and policy version | — |
+| **Report must not contain secret values** | DELIVERED | `report.js` stores counts and hashes only; corpus assertions assert absence | — |
+| **Community: local-first PDF redaction engine** | DELIVERED | `src/core/`, `src/text/`, `src/redact/`, `src/verify/`; no runtime dependency | — |
+| **Community: search / discovery** | PARTIAL | CLI: literal, regex, rect, term-file, case folding. Page: literal terms only | Page parity; OCR |
+| **Community: manual redaction** | DELIVERED | CLI `--rect page:x,y,w,h`; page uses term selection | Page has no rectangle tool |
+| **Community: verification** | DELIVERED | Same verifier for page, CLI and API | — |
+| **Community: CLI** | DELIVERED | `bin/redactlocal.mjs`; `redact` / `verify` / `inspect`; documented exit codes; 40 contract assertions | — |
+| **Community: docs** | PARTIAL | `README.md`, `docs/ARCHITECTURE.md`, `docs/THREAT_MODEL.md`, `docs/KNOWN_LIMITATIONS.md`, `docs/IMPLEMENTATION_ROADMAP.md`, `docs/INITIAL_AUDIT.md` | Contribution guide, code of conduct, changelog, release process |
+| **Community: reproducible tests** | DELIVERED | `npm test` → exit 0: 23 engine, 22 fixtures, 40 CLI, 63 API | Property-based and fuzz tests |
+| **Adversarial synthetic PDF corpus** | DELIVERED | `test/helpers/fixtures.mjs`; 22 fixtures; 21 `VERIFIED`, `image-xobject` `INCOMPLETE` by design | Corpus target was ≥60; grow it |
+| **Synthetic fixtures, no real customer documents** | DELIVERED | Every fixture is built in memory by `src/pdf-builder.js` / `fixtures.mjs` | — |
+| **Enterprise: REST API** | DELIVERED | `server/api.mjs`; 18 routes; `63 passed` API contract | OpenAPI specification |
+| **Enterprise: SDKs** | NOT DELIVERED | — | JS and Python SDKs; none exist |
+| **Enterprise: batch** | NOT DELIVERED | `batchMaxFiles` entitlement exists in `config/editions.mjs` and is exposed by `GET /v1/capabilities`, but no endpoint accepts more than one document | Batch intake endpoint, or remove the entitlement |
+| **Enterprise: AI-assisted PII discovery** | PARTIAL | `server/pii.mjs` rule engine with checksum validation, confidence, reason, masked preview | Not AI/ML; no evaluation harness; no custom detectors |
+| **Enterprise: OCR** | NOT DELIVERED | No engine, provider or adapter anywhere in `src/`, `server/`, `bin/` | OCR provider; until then the OCR-layer and image-region checks report `INCOMPLETE` |
+| **Enterprise: review workflows** | NOT DELIVERED | No approval gate, no review queue, no reviewer assignment | Same gap as Stage: Review |
+| **Enterprise: audit** | DELIVERED | `server/audit.mjs` hash-chained append-only log with `verify()` and paging; `GET /v1/audit` | — |
+| **Enterprise: RBAC** | DELIVERED | `server/auth.mjs`; `owner`/`admin`/`analyst`/`viewer`; permission per route; escalation guard (an admin cannot mint an owner) | — |
+| **Enterprise: SSO-ready design** | NOT DELIVERED | Only a `FEATURES.SSO_READY` constant in `config/editions.mjs` | A design document and an actual provider seam. A feature constant is not a design |
+| **Enterprise: metering** | DELIVERED | `server/metering.mjs`; quota checked **before** work starts; refusal is `429 quota_exceeded` with no job created | — |
+| **Enterprise: billing interfaces** | PARTIAL | `server/billing.mjs` seam; null adapter throws `not_implemented`; live mode without an adapter refuses to start | A real adapter; no live payments |
+| **Configurable pricing** | PARTIAL | `config/editions.mjs` holds list prices in integer minor units, marked `proposed: true` | `index.html:96` hardcodes a $29 Stripe **test** link outside that config |
+| **Truthful marketing** | DELIVERED | `README.md` and `LAUNCH.md` rewritten against verified behaviour at `b95bdc3`; no testimonials, logos, certifications, ARR, retention or usage figures claimed anywhere | — |
+| **Compliance-readiness docs (never certification)** | PARTIAL | `docs/THREAT_MODEL.md` states the control set and what is absent | No dedicated compliance-readiness document; none should claim certification |
+| **Never claim 100% PII detection** | DELIVERED | `KNOWN_LIMITATIONS.md` §26: verification proves absence only of what was searched for | — |
+| **Never expose secrets in API errors** | DELIVERED | `server/errors.mjs` envelopes; `test/api.test.mjs` asserts a 404 does not echo a document id | — |
+| **Never upload documents to third-party AI by default** | DELIVERED | `app.js` has no `fetch`/`XHR`/WebSocket/beacon; the API makes no external calls | — |
+| **Never convert INCOMPLETE/UNSUPPORTED into VERIFIED** | DELIVERED | Monotonic aggregation `FAILED > UNSUPPORTED > INCOMPLETE > VERIFIED`; `validateReport` rejects a headline weaker than its own checks | — |
+| **Never mark unsupported structures as safely processed** | DELIVERED | DCT/JPX/CCITT/JBIG2 refused by name → `UNSUPPORTED`; encrypted → `EncryptedDocumentError` | — |
+| **Fail-closed bounds** | DELIVERED | `src/limits.js` enforced by lexer, filters, parser | — |
+| **Maintainability for a small team** | PARTIAL | Files mostly under 400 lines; module boundaries documented in `ARCHITECTURE.md` | The two live engine generations (§2.1) must be consolidated |
+| **LICENSE** | NOT DELIVERED | `README.md` says MIT; `package.json` has no `license` field | Add `LICENSE` and set `package.json` `license` |
+| **CI** | NOT DELIVERED | No `.github/workflows/` | CI workflow running `npm test` |
+| **Deployment** | NOT DELIVERED | No `Dockerfile`, no compose file, no published image | Packaging |
+| **Independent certification** | NOT DELIVERED — and must not be claimed | — | An actual third-party assessment |
+
+## The 14 verification checks
+
+Every check is implemented in `src/verify/verify.js`. The third column states
+whether it can return a pass on this build.
+
+| # | Check | Can pass on this build |
+| --- | --- | --- |
+| 1 | Text extraction verification | Yes |
+| 2 | Raw-byte inspection | Yes |
+| 3 | Stream decompression and inspection | Yes |
+| 4 | Metadata inspection | Yes |
+| 5 | Annotation inspection | Yes |
+| 6 | Form-data inspection | Yes |
+| 7 | Attachment inspection | Yes |
+| 8 | Image-region verification | Only for Flate/RunLength/ASCII; DCT/JPX/CCITT/JBIG2 → `UNSUPPORTED` |
+| 9 | OCR-layer inspection | No — no OCR exists, so it reports `INCOMPLETE` |
+| 10 | Object-reference analysis | Yes |
+| 11 | Incremental revision inspection | Yes |
+| 12 | Output integrity checks | Yes |
+| 13 | Independent parser validation | Node only (`pdfjs-dist` devDependency); reported as not performed in the browser |
+| 14 | File-open compatibility checks | Yes |
+
+## How to re-verify this table
+
+```bash
+npm test
+```
+
+A row that is `DELIVERED` with no matching assertion or file path is a defect in
+this document, not a feature.

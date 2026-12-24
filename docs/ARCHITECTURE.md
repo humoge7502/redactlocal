@@ -56,12 +56,14 @@ The flat modules are **real implementations**, not re-export shims:
 
 Who imports which:
 
-- **Legacy generation** — `src/pipeline.js` (the public orchestration API used by
-  the CLI's `inspect` path and by `server/runner.mjs` discovery) and
+- **Legacy generation** — `src/pipeline.js` (orchestration used by
+  `server/runner.mjs` for document load and plain-text extraction) and
   `test/engine.test.mjs` import the flat modules.
 - **Refactored generation** — `src/engine.js` (the redaction entry point behind
   both CLI `redact` and the API), `app.js`, and the verification/corpus tests
   import from `src/core/`, `src/text/`, `src/redact/`, `src/verify/`.
+  `bin/redactlocal.mjs` imports `src/engine.js` and `src/verify/*` directly; it
+  does not use `src/pipeline.js`.
 - **Crossing the boundary** — `src/redact/text-edit.js` imports from
   `src/text/fonts.js`; `src/text/extractor.js` imports from `src/text/fonts.js`.
 
@@ -152,9 +154,9 @@ rejects any report whose headline is weaker than its own checks.
 ## 3. Community edition
 
 - `index.html` + `app.js`: ES modules, no framework, no bundler, no build step.
-- Flow: upload → text/inventory preview → search or region select → apply → verify → export.
+- Flow: drop file → text-layer preview → search by literal term → apply → verify → export.
 - Rendering is a text-layer and inventory preview; there is no full-page rasteriser. When the independent parser is unavailable, verification records that check as *not performed* rather than passing it.
-- Privacy: strict CSP, no network calls from the page, object URLs revoked on unload, no analytics.
+- Privacy: no network calls from the page (`app.js` contains no `fetch`, `XMLHttpRequest`, WebSocket or beacon), object URLs revoked on unload, no analytics. There is **no CSP meta tag** in `index.html`; the page is served as a static file and relies on the operator's server for response headers. `THREAT_MODEL.md` T7 records this as an open gap.
 
 The CLI exposes three commands — `redact`, `verify`, `inspect` — exiting
 `0 VERIFIED`, `1 FAILED`, `2 UNSUPPORTED`, `3 INCOMPLETE`, `64 USAGE`,
