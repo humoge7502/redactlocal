@@ -227,6 +227,19 @@ export async function redactDocument(bytes, opts = {}) {
   const sanitised = sanitizeDocument(doc, opts.sanitize || {});
   const unsupported = [...sanitised.unsupported];
 
+  // Limitations the *caller* knows about but the engine cannot see. The CLI
+  // uses this when a run has no literal value to search the output for — a
+  // regular-expression-only redaction removes matched text but cannot prove it
+  // is gone, because "gone" is defined against a fixed string. Recording that
+  // here rather than leaving it out keeps the leak checks from reporting
+  // "no redacted value found" over a search they never performed, which would
+  // turn "we did not check" into "verified".
+  if (Array.isArray(opts.scopeLimitations)) {
+    for (const s of opts.scopeLimitations) {
+      if (typeof s === 'string' && s.trim() && !unsupported.includes(s)) unsupported.push(s);
+    }
+  }
+
   const pages = doc.getPages();
   let removedGlyphs = 0;
   let matchCount = 0;

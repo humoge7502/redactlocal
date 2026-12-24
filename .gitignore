@@ -3,6 +3,8 @@ node_modules/
 
 # Generated test artefacts and local scratch output.
 test/sample.pdf
+test/cli-*.pdf
+test/cli-report.json
 *.redacted.pdf
 /out/
 /tmp/

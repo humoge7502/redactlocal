@@ -438,7 +438,13 @@ export async function verifyBytes(bytes, opts = {}) {
   // ---- 8. Image-region verification
   const imageRedactions = Array.isArray(opts.imageRedactions) ? opts.imageRedactions : [];
   if (imageRedactions.length === 0) {
-    if (inv.imageXObjects.length > 0 && opts.ocrPerformed === false) {
+    // "OCR did not run" is `!== true`, not `=== false`. A caller that never
+    // mentions the flag — the CLI's standalone verify, any embedder driving
+    // verifyBytes directly — has not run OCR, and an absent flag must not be
+    // read as a completed scan. With `=== false` an undefined value skipped
+    // this branch and the else below claimed the pixels were clean, which is the
+    // same fail-open shape the opt-in pdfjs check used to have.
+    if (inv.imageXObjects.length > 0 && opts.ocrPerformed !== true) {
       record('image-region', STATUS.INCOMPLETE,
         `${inv.imageXObjects.length} image object(s) present, no image redaction requested and no OCR scan performed`);
     } else {
@@ -470,23 +476,29 @@ export async function verifyBytes(bytes, opts = {}) {
   }
 
   // ---- 9. OCR-layer inspection
+  //
+  // The question this check answers is "was text baked into pixels examined?".
+  // It must be answered for every document that HAS pixels, not only for one
+  // that also happens to carry an invisible text layer. The previous guard
+  // reached the escalation branch only when invisibleTotal > 0, so an
+  // image-only page — the case where the risk is highest — fell through to
+  // "No OCR-dependent text layer detected": a confident answer to a question
+  // nobody had asked. The ocrPerformed test is `!== true` for the same reason
+  // as the image-region guard above: an absent flag means no OCR ran.
   const invisibleTotal = pageStats.reduce((a, p) => a + p.invisible, 0);
+  const imagesPresent = inv.imageXObjects.length > 0;
   if (opts.ocrPerformed === true) {
     // An OCR pass ran and its findings were reviewed; the text checks above
     // already cover the resulting text layer.
     record('ocr-layer', STATUS.VERIFIED, 'OCR layer scanned; extracted text checked above');
+  } else if (imagesPresent) {
+    record('ocr-layer', STATUS.INCOMPLETE,
+      `${inv.imageXObjects.length} image object(s) present and no OCR-layer scan was performed; text baked into pixels was not examined`);
+    warnings.push('Image text may remain: no OCR scan was performed on this document');
   } else if (invisibleTotal > 0) {
-    // Invisible text was found and removed with the rest — but if images remain
-    // and no OCR ran, a text layer baked into pixels is unexamined.
-    if (inv.imageXObjects.length > 0) {
-      record('ocr-layer', STATUS.INCOMPLETE,
-        'Document contains images and no OCR-layer scan was performed; text baked into pixels was not examined');
-      warnings.push('Image text may remain: no OCR scan was performed on this document');
-    } else {
-      record('ocr-layer', STATUS.VERIFIED, `${invisibleTotal} invisible glyph(s) were present and were checked with all text`);
-    }
+    record('ocr-layer', STATUS.VERIFIED, `${invisibleTotal} invisible glyph(s) were present and were checked with all text`);
   } else {
-    record('ocr-layer', STATUS.VERIFIED, 'No OCR-dependent text layer detected');
+    record('ocr-layer', STATUS.VERIFIED, 'No images and no OCR-dependent text layer detected');
   }
 
   // ---- 14. File-open compatibility
