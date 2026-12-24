@@ -109,6 +109,15 @@ landed in the API instead, and the OCR adapter does not exist at all.
       owner/admin/analyst/viewer, documents, durable job queue, hash-chained
       audit log, monthly metering with the quota checked before work starts,
       idempotency keys, paginated audit reads, health endpoint, error envelope.
+- [x] Review workflow — `POST /v1/reviews` persists discovery candidates as
+      offsets, type, confidence and a masked preview; decisions are accept /
+      reject / pending; `POST /v1/reviews/:id/apply` re-runs discovery over the
+      same content-addressed bytes, resolves accepted offsets to literals in
+      memory only, and refuses with 409 if any candidate no longer matches. An
+      applied review is immutable. `review.created`, `review.decided` and
+      `review.apply` are audited; the literals never are.
+- [ ] Reviewer assignment, a review queue, reviewer comments and bulk
+      decisions. The record shows what was decided, not who was asked.
 - [ ] Session authentication. API keys only.
 - [ ] Retention enforcement — `retentionDays` is an entitlement field no code reads.
 - [ ] Document deletion endpoint. `DELETE` exists for API keys only.

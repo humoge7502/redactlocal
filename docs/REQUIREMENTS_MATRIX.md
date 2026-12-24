@@ -13,7 +13,7 @@ has reviewed this code.
 | Requirement | Status | Evidence | Remaining work |
 | --- | --- | --- | --- |
 | **Stage: Discover** | PARTIAL | `server/pii.mjs` `discoverPii` / `DETECTOR_TYPES`; `POST /v1/discoveries`; CLI `--term`, `--pattern`, `--term-file`, `--rect`; page term search | OCR does not exist; the page has no region selection, regex or case toggle; no allow/deny lists |
-| **Stage: Review** | NOT DELIVERED | Discovery returns masked candidates only (`server/pii.mjs:181` `maskValue`) | No persisted review state, no approve/reject gate, no review UI or endpoint |
+| **Stage: Review** | PARTIAL | `POST /v1/reviews` persists candidates as offsets, type, confidence and a masked preview (`server/api.mjs publicReview`); accept/reject via `POST /v1/reviews/:id/decisions`; apply gated on at least one acceptance; applied reviews immutable; 27 contract assertions | No review UI; no bulk approve/reject; no reviewer comments or assignment; the page has no review surface at all |
 | **Stage: Apply** | DELIVERED | `src/engine.js` `redactDocument`; `src/redact/text-edit.js:197` single `[...] TJ` rewrite | — |
 | **Stage: Reconstruct** | DELIVERED | `src/core/writer.js`; reachability sweep from catalog only; output has no `/Prev`, no `/Encrypt` | — |
 | **Stage: Verify** | DELIVERED | `src/verify/verify.js`, `src/verify/report.js`, `src/verify/status.js` | — |
@@ -28,15 +28,15 @@ has reviewed this code.
 | **Community: verification** | DELIVERED | Same verifier for page, CLI and API | — |
 | **Community: CLI** | DELIVERED | `bin/redactlocal.mjs`; `redact` / `verify` / `inspect`; documented exit codes `0`–`3`, `64`, `65`, `70`; 59 contract assertions | — |
 | **Community: docs** | PARTIAL | `README.md`, `docs/ARCHITECTURE.md`, `docs/THREAT_MODEL.md`, `docs/KNOWN_LIMITATIONS.md`, `docs/IMPLEMENTATION_ROADMAP.md`, `docs/INITIAL_AUDIT.md` | Contribution guide, code of conduct, changelog, release process |
-| **Community: reproducible tests** | DELIVERED | `npm test` → exit 0: 23 engine, 22 fixtures, 59 CLI, 204 fuzz over 132 mutants, 63 API; the fuzz suite was RED 56/204 against the unfixed engine | Property-based tests over *generated* layouts. The fuzz suite covers corrupted input, not generated valid input |
+| **Community: reproducible tests** | DELIVERED | `npm test` → exit 0: 23 engine, 22 fixtures, 59 CLI, 204 fuzz over 132 mutants, 90 API; both the fuzz suite and the review suite were shown RED against the tree before their feature landed | Property-based tests over *generated* layouts. The fuzz suite covers corrupted input, not generated valid input |
 | **Adversarial synthetic PDF corpus** | DELIVERED | `test/helpers/fixtures.mjs`; 22 fixtures; 21 `VERIFIED`, `image-xobject` `INCOMPLETE` by design | Corpus target was ≥60; grow it |
 | **Synthetic fixtures, no real customer documents** | DELIVERED | Every fixture is built in memory by `src/pdf-builder.js` / `fixtures.mjs` | — |
-| **Enterprise: REST API** | DELIVERED | `server/api.mjs`; 18 routes; `63 passed` API contract | OpenAPI specification |
+| **Enterprise: REST API** | DELIVERED | `server/api.mjs`; 22 routes; `90 passed` API contract | OpenAPI specification |
 | **Enterprise: SDKs** | NOT DELIVERED | — | JS and Python SDKs; none exist |
 | **Enterprise: batch** | NOT DELIVERED | `batchMaxFiles` entitlement exists in `config/editions.mjs` and is exposed by `GET /v1/capabilities`, but no endpoint accepts more than one document | Batch intake endpoint, or remove the entitlement |
 | **Enterprise: AI-assisted PII discovery** | PARTIAL | `server/pii.mjs` rule engine with checksum validation, confidence, reason, masked preview | Not AI/ML; no evaluation harness; no custom detectors |
 | **Enterprise: OCR** | NOT DELIVERED | No engine, provider or adapter anywhere in `src/`, `server/`, `bin/` | OCR provider; until then the OCR-layer and image-region checks report `INCOMPLETE` |
-| **Enterprise: review workflows** | NOT DELIVERED | No approval gate, no review queue, no reviewer assignment | Same gap as Stage: Review |
+| **Enterprise: review workflows** | PARTIAL | Persisted review state with accept/reject decisions, an apply gate that refuses with 409 when a candidate no longer resolves, immutability after apply, per-tenant scoping and audit entries for `review.created` / `review.decided` / `review.apply`; `FEATURES.REVIEW_WORKFLOW` gates the routes | No review queue, no reviewer assignment, no reviewer comments, no bulk approve/reject, no review UI. Assignment is the substantive gap: the record shows *what* a reviewer decided, not *who* was asked to |
 | **Enterprise: audit** | DELIVERED | `server/audit.mjs` hash-chained append-only log with `verify()` and paging; `GET /v1/audit` | — |
 | **Enterprise: RBAC** | DELIVERED | `server/auth.mjs`; `owner`/`admin`/`analyst`/`viewer`; permission per route; escalation guard (an admin cannot mint an owner) | — |
 | **Enterprise: SSO-ready design** | NOT DELIVERED | Only a `FEATURES.SSO_READY` constant in `config/editions.mjs` | A design document and an actual provider seam. A feature constant is not a design |

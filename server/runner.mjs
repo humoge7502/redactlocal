@@ -115,6 +115,25 @@ export async function runRedaction(inputBytes, spec, { now = () => new Date().to
 }
 
 /**
+ * The document's extractable text, joined exactly the way discovery joins it.
+ *
+ * Server-internal and never persisted. The job queue keeps redaction terms in
+ * memory for the life of a job because they are the answer key for the
+ * document being sanitised; a review stores offsets and masked previews only,
+ * and this function is how an apply turns those offsets back into literals
+ * without ever writing the literals down.
+ */
+export async function extractDocumentText(inputBytes) {
+  const doc = await loadDocument(inputBytes);
+  const pages = doc.getPages();
+  const parts = [];
+  for (const page of pages) {
+    parts.push(await extractPlainText(doc, page));
+  }
+  return { text: parts.join('\n'), pages: pages.length };
+}
+
+/**
  * Rule-based PII discovery over a PDF's extractable text.
  *
  * Text is assembled through the same extractor the redaction path uses, so a
@@ -122,20 +141,50 @@ export async function runRedaction(inputBytes, spec, { now = () => new Date().to
  * decoder would let discovery report things redaction cannot act on.
  */
 export async function runDiscovery(inputBytes, spec = {}) {
-  const doc = await loadDocument(inputBytes);
-  const pages = doc.getPages();
-  const parts = [];
-  for (const page of pages) {
-    parts.push(await extractPlainText(doc, page));
-  }
-  const text = parts.join('\n');
+  const { text, pages } = await extractDocumentText(inputBytes);
   const findings = discoverPii(text, spec.types ? { types: spec.types } : {});
   return {
-    pages: pages.length,
+    pages,
     charactersScanned: text.length,
     findings,
     note: 'Rule-based detection with checksum validation where a checksum exists. '
       + 'Confidence is a rule judgement, not a measured probability, and no '
       + 'precision or recall figure has been established for these detectors.',
   };
+}
+
+/**
+ * Turn accepted review candidates back into literal terms.
+ *
+ * A review is applied by re-running discovery over the same bytes and checking
+ * that each accepted candidate is still present at the exact range the reviewer
+ * approved. That check is what makes a stored offset trustworthy: documents are
+ * content-addressed, so the same id means the same bytes and the same ranges,
+ * and a candidate that no longer resolves means the assumption has been broken
+ * and the apply must refuse rather than redact something else.
+ *
+ * Returns the literals only to the caller, in memory. `missing` names the
+ * candidates that could not be resolved, so the caller can refuse by identity
+ * without revealing content.
+ *
+ * @returns {Promise<{terms: string[], missing: string[]}>}
+ */
+export async function literalsForFindings(inputBytes, spec, accepted) {
+  const { text } = await extractDocumentText(inputBytes);
+  const findings = discoverPii(text, spec && spec.types ? { types: spec.types } : {});
+  const terms = [];
+  const missing = [];
+  for (const candidate of accepted) {
+    const still = findings.some((f) => f.start === candidate.start
+      && f.end === candidate.end && f.type === candidate.type);
+    if (!still) {
+      missing.push(candidate.id);
+      continue;
+    }
+    const literal = text.slice(candidate.start, candidate.end);
+    if (literal) terms.push(literal);
+  }
+  // Two candidates can resolve to the same literal; searching for it twice adds
+  // nothing to the job and would double-count matches in the report.
+  return { terms: [...new Set(terms)], missing };
 }

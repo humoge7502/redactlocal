@@ -423,6 +423,128 @@ try {
     }
   }
 
+  // ---- 17. Review workflow: discover → decide → apply → verify.
+  //
+  // The Review stage is where a human, not a regex, decides what leaves the
+  // document. The properties that matter here: a review never holds a literal
+  // value, an apply with nothing accepted is refused, an applied review is
+  // immutable, tenancy is enforced, and the resulting job still goes through
+  // the same fourteen checks as any other redaction.
+  {
+    const created = await call('POST', '/v1/reviews', { key: ownerKey, body: { documentId } });
+    check('a review is created', created.status === 201,
+      `${created.status} ${JSON.stringify(created.body).slice(0, 200)}`);
+    const review = created.body.data;
+    check('the review starts open', review.status === 'open', review.status);
+    check('the review finds candidates', review.candidates.length > 0, `${review.candidates.length}`);
+    check('every candidate starts pending',
+      review.candidates.every((c) => c.decision === 'pending'));
+    check('the review never contains the literal value',
+      !JSON.stringify(review).includes(secret));
+
+    const emailCandidate = review.candidates.find((c) => c.type === 'email');
+    check('the review carries the discovered email', Boolean(emailCandidate));
+
+    // An apply with nothing accepted would produce an unchanged document and a
+    // record that says it was reviewed. Refuse it.
+    const empty = await call('POST', `/v1/reviews/${review.id}/apply`, { key: ownerKey });
+    check('applying with nothing accepted is refused', empty.status === 400, `${empty.status}`);
+    check('the refusal says what to do', /accepted/i.test(empty.body.error.message),
+      empty.body.error.message);
+
+    const decisions = review.candidates.map((c) => ({
+      candidateId: c.id,
+      decision: c.id === emailCandidate.id ? 'accepted' : 'rejected',
+    }));
+    const decided = await call('POST', `/v1/reviews/${review.id}/decisions`, {
+      key: ownerKey, body: { decisions },
+    });
+    check('decisions are recorded', decided.status === 200,
+      `${decided.status} ${JSON.stringify(decided.body).slice(0, 200)}`);
+    check('the counts reflect the decisions',
+      decided.body.data.counts.accepted === 1
+      && decided.body.data.counts.rejected === review.candidates.length - 1,
+      JSON.stringify(decided.body.data.counts));
+    check('the decided review still holds no literal',
+      !JSON.stringify(decided.body.data).includes(secret));
+
+    // An unknown candidate id is a client error on a review the caller owns.
+    const bogus = await call('POST', `/v1/reviews/${review.id}/decisions`, {
+      key: ownerKey, body: { decisions: [{ candidateId: 'c999', decision: 'accepted' }] },
+    });
+    check('an unknown candidate id is a 400', bogus.status === 400, `${bogus.status}`);
+
+    const applied = await call('POST', `/v1/reviews/${review.id}/apply`, { key: ownerKey });
+    check('the apply is accepted', applied.status === 202,
+      `${applied.status} ${JSON.stringify(applied.body).slice(0, 200)}`);
+    check('the review is marked applied', applied.body.data.review.status === 'applied',
+      applied.body.data.review.status);
+    const jobId = applied.body.data.job.id;
+    await queue.drain();
+
+    const j = await call('GET', `/v1/jobs/${jobId}`, { key: ownerKey });
+    check('the applied job succeeds', j.body.data.status === 'succeeded', j.body.data.status);
+    check('the applied job is VERIFIED', j.body.data.report.status === 'VERIFIED',
+      j.body.data.report.status);
+    check('the applied job still runs all fourteen checks',
+      j.body.data.report.checks.length >= 14, `${j.body.data.report.checks.length}`);
+    const out = await call('GET', `/v1/documents/${j.body.data.result.outputId}`, { key: ownerKey });
+    check('the applied output is free of the accepted value',
+      !Buffer.from(out.body).toString('latin1').includes(secret));
+
+    // An applied review is immutable. Replaying it could silently re-redact a
+    // document the reviewer already signed off on.
+    const replay = await call('POST', `/v1/reviews/${review.id}/apply`, { key: ownerKey });
+    check('an applied review cannot be applied twice', replay.status === 409, `${replay.status}`);
+    const late = await call('POST', `/v1/reviews/${review.id}/decisions`, {
+      key: ownerKey, body: { decisions: [{ candidateId: 'c0', decision: 'rejected' }] },
+    });
+    check('an applied review accepts no further decisions', late.status === 409, `${late.status}`);
+
+    // Roles: a viewer has document:read but not document:write, so it may read
+    // a review and must not drive one.
+    const asViewer = await call('POST', '/v1/reviews', { key: viewerKey, body: { documentId } });
+    check('a viewer cannot create a review', asViewer.status === 403, `${asViewer.status}`);
+    const viewerRead = await call('GET', `/v1/reviews/${review.id}`, { key: viewerKey });
+    check('a viewer can read a review', viewerRead.status === 200, `${viewerRead.status}`);
+
+    // Tenancy: another organisation gets 404, and the body does not confirm
+    // that the identifier exists.
+    const tenantId = 'org_review_tenant';
+    const tenantKey = mintKey();
+    const at2 = new Date().toISOString();
+    await store.mutate((state) => {
+      state.orgs[tenantId] = {
+        id: tenantId, name: 'Review Tenant', edition: ent.edition, createdAt: at2,
+      };
+      state.keys[tenantKey.id] = {
+        id: tenantKey.id, orgId: tenantId, role: 'owner', label: 'review-secondary',
+        salt: tenantKey.salt, hash: tenantKey.hash, createdAt: at2,
+      };
+      return true;
+    });
+    const cross = await call('GET', `/v1/reviews/${review.id}`, { key: tenantKey.plaintext });
+    check('a second tenant cannot read this review', cross.status === 404, `${cross.status}`);
+    check('the 404 does not confirm the review exists',
+      !JSON.stringify(cross.body).includes(review.id),
+      JSON.stringify(cross.body).slice(0, 160));
+    const crossApply = await call('POST', `/v1/reviews/${review.id}/apply`, {
+      key: tenantKey.plaintext,
+    });
+    check('a second tenant cannot apply this review', crossApply.status === 404,
+      `${crossApply.status}`);
+
+    // The audit records the workflow, and never the content it acted on.
+    const audit = await call('GET', '/v1/audit?limit=200', { key: ownerKey });
+    const actions = audit.body.data.entries.map((e) => e.action);
+    check('the audit records the review lifecycle',
+      actions.includes('review.created') && actions.includes('review.decided')
+      && actions.includes('review.apply'),
+      JSON.stringify([...new Set(actions)]));
+    check('the audit never contains the reviewed value',
+      !JSON.stringify(audit.body).includes(secret));
+  }
+
   console.log(`${passed} passed, ${problems} failed  — API contract`);
 } finally {
   await api.close().catch(() => {});

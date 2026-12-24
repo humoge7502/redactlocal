@@ -35,13 +35,14 @@ The honest inverse: this build removes text and does not paint a box. A redacted
 npm test
 ```
 
-The chain runs eight suites and prints its own totals. Current state:
+The chain runs nine suites and prints its own totals. Current state:
 
 ```
 23 passed, 0 failed                                      — engine
 22 fixture(s) held to the artefact invariants, 0 problem(s) — adversarial corpus
-40 passed, 0 failed                                      — CLI contract
-63 passed, 0 failed                                      — API contract
+59 passed, 0 failed                                      — CLI contract
+204 passed, 0 failed                                     — mutation fuzz (132 mutants)
+90 passed, 0 failed                                      — API contract
 ```
 
 Included in the engine suite are the two assertions that scan the **raw output bytes**:
@@ -75,7 +76,9 @@ The page is narrower than the CLI: exact terms only, no regex, no region selecti
 
 ## Enterprise API
 
-`server/` is a multi-tenant HTTP API over the same engine — scrypt-hashed API keys, RBAC over owner/admin/analyst/viewer, a durable job queue, a hash-chained audit log, monthly metering with the quota checked *before* work starts, idempotency keys, rule-based PII discovery with checksum validation, and entitlements resolved from `config/editions.mjs`.
+`server/` is a multi-tenant HTTP API over the same engine — scrypt-hashed API keys, RBAC over owner/admin/analyst/viewer, a durable job queue, a hash-chained audit log, monthly metering with the quota checked *before* work starts, idempotency keys, rule-based PII discovery with checksum validation, a review workflow, and entitlements resolved from `config/editions.mjs`.
+
+The review workflow is the Discover → Review → Apply → Verify loop with a human in the middle: `POST /v1/reviews` runs discovery and persists the candidates as offsets, type, confidence and a **masked preview** — never the literal value; a reviewer accepts or rejects each one; `POST /v1/reviews/:id/apply` re-runs discovery over the same content-addressed bytes, resolves each accepted offset back to a literal **in memory only**, and refuses with 409 if any candidate no longer matches rather than redacting a nearby string. An applied review is immutable, and its output goes through the same fourteen verification checks as any other redaction.
 
 It is a pilot-grade service and says so. The store is a single JSON file, there is no encryption at rest, no retention sweep, no SSO, no document-deletion endpoint, and no billing adapter. The default edition is `community`, which is not entitled to the API at all, and the listener binds loopback.
 

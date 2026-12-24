@@ -25,7 +25,7 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 
-import { runRedaction, runDiscovery } from './runner.mjs';
+import { runRedaction, runDiscovery, extractDocumentText, literalsForFindings } from './runner.mjs';
 import { authenticate, hasPermission, mintKey, PERMISSION, ROLE } from './auth.mjs';
 import { createAuditLog } from './audit.mjs';
 import { assertQuota, periodFor, recordUsage, usageFor } from './metering.mjs';
@@ -198,6 +198,46 @@ function publicJob(job) {
         warnings: job.report.warnings,
       }
       : null,
+  };
+}
+
+/**
+ * Review shape safe to return.
+ *
+ * A review holds offsets, detector type, a rule confidence and a masked
+ * preview — the same fields the discovery endpoint already returns. It never
+ * holds the literal value: the whole point of the workflow is that a human
+ * decides what to delete, and a stored list of the exact secrets would be a
+ * more attractive target than the document itself.
+ */
+function publicReview(review) {
+  const accepted = review.candidates.filter((c) => c.decision === 'accepted').length;
+  const rejected = review.candidates.filter((c) => c.decision === 'rejected').length;
+  return {
+    id: review.id,
+    documentId: review.documentId,
+    status: review.status,
+    types: review.types ?? null,
+    createdAt: review.createdAt,
+    updatedAt: review.updatedAt,
+    appliedJobId: review.appliedJobId ?? null,
+    appliedAt: review.appliedAt ?? null,
+    counts: {
+      total: review.candidates.length,
+      accepted,
+      rejected,
+      pending: review.candidates.length - accepted - rejected,
+    },
+    candidates: review.candidates.map((c) => ({
+      id: c.id,
+      type: c.type,
+      confidence: c.confidence,
+      reason: c.reason,
+      preview: c.preview,
+      start: c.start,
+      end: c.end,
+      decision: c.decision,
+    })),
   };
 }
 
@@ -606,6 +646,217 @@ export function createApi({
       return true;
     });
     return { body: successEnvelope(found) };
+  });
+
+  // ---- review workflow ----------------------------------------------------
+  //
+  // Discover → Review → Apply → Verify, with the reviewer in the middle.
+  //
+  // A review is a durable record of what a human decided, not a second copy of
+  // the document's secrets. It stores offsets, detector type, rule confidence
+  // and a masked preview — never the literal value. `POST /apply` re-runs
+  // discovery over the same content-addressed bytes and resolves each accepted
+  // offset back to a literal in memory, refusing if any candidate no longer
+  // matches. That is the strongest property available here: the literals exist
+  // only inside the process, and only for the duration of the job.
+
+  function reviewId() {
+    return `rev_${randomBytes(12).toString('base64url')}`;
+  }
+
+  function ownedReview(id, orgId) {
+    const review = store.state.reviews[id];
+    if (!review || review.orgId !== orgId) throw notFound('No such review');
+    return review;
+  }
+
+  function requireReviewFeature(caller) {
+    requirePermission(caller, PERMISSION.DOCUMENT_WRITE);
+    requireFeature(FEATURES.REVIEW_WORKFLOW);
+  }
+
+  route('POST', /^\/v1\/reviews$/, async (ctx) => {
+    const caller = requireCaller(ctx.req);
+    requireReviewFeature(caller);
+    checkRate(caller.keyRecord.id);
+
+    const body = await readJSON(ctx.req);
+    const documentId = body.documentId;
+    if (typeof documentId !== 'string' || !HASH.test(documentId)) {
+      throw badRequest('documentId is required and must be the id returned by POST /v1/documents');
+    }
+    ownedDocument(documentId, caller.org.id);
+    if (body.types !== undefined && !Array.isArray(body.types)) throw badRequest('types must be an array');
+
+    const bytes = await readFile(objectPath(documentId));
+    const view = new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const found = await runDiscovery(view, { types: body.types });
+
+    const at = now();
+    const id = reviewId();
+    const review = {
+      id,
+      orgId: caller.org.id,
+      documentId,
+      status: 'open',
+      types: body.types ?? null,
+      createdAt: at,
+      updatedAt: at,
+      appliedJobId: null,
+      appliedAt: null,
+      candidates: found.findings.map((f, i) => ({
+        id: `c${i}`,
+        type: f.type,
+        confidence: f.confidence,
+        reason: f.reason,
+        preview: f.preview,
+        start: f.start,
+        end: f.end,
+        decision: 'pending',
+      })),
+    };
+
+    await store.mutate((state) => {
+      state.reviews[id] = review;
+      audit.append({
+        at, actorId: caller.keyRecord.id, orgId: caller.org.id, action: 'review.created',
+        target: id, outcome: 'success',
+        meta: { documentId, candidates: review.candidates.length },
+      });
+      return true;
+    });
+
+    return { status: 201, body: successEnvelope(publicReview(review)) };
+  });
+
+  route('GET', /^\/v1\/reviews$/, async (ctx) => {
+    const caller = requireCaller(ctx.req);
+    requirePermission(caller, PERMISSION.DOCUMENT_READ);
+    requireFeature(FEATURES.REVIEW_WORKFLOW);
+    const limit = Math.min(Math.max(Number(ctx.url.searchParams.get('limit')) || 50, 1), 200);
+    const status = ctx.url.searchParams.get('status');
+    const mine = Object.values(store.state.reviews)
+      .filter((r) => r.orgId === caller.org.id && (!status || r.status === status))
+      .sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1));
+    return {
+      body: successEnvelope(mine.slice(0, limit).map((r) => ({
+        id: r.id, documentId: r.documentId, status: r.status,
+        createdAt: r.createdAt, updatedAt: r.updatedAt, appliedJobId: r.appliedJobId ?? null,
+      })), { total: mine.length, limit }),
+    };
+  });
+
+  route('GET', /^\/v1\/reviews\/([^/]+)$/, async (ctx) => {
+    const caller = requireCaller(ctx.req);
+    requirePermission(caller, PERMISSION.DOCUMENT_READ);
+    requireFeature(FEATURES.REVIEW_WORKFLOW);
+    return { body: successEnvelope(publicReview(ownedReview(ctx.params[0], caller.org.id))) };
+  });
+
+  route('POST', /^\/v1\/reviews\/([^/]+)\/decisions$/, async (ctx) => {
+    const caller = requireCaller(ctx.req);
+    requireReviewFeature(caller);
+
+    const review = ownedReview(ctx.params[0], caller.org.id);
+    if (review.status !== 'open') {
+      throw new ApiError('conflict', `This review is ${review.status}; decisions are closed`);
+    }
+
+    const body = await readJSON(ctx.req);
+    if (!Array.isArray(body.decisions) || body.decisions.length === 0) {
+      throw badRequest('decisions must be a non-empty array');
+    }
+
+    const at = now();
+    const applied = await store.mutate((state) => {
+      const target = state.reviews[review.id];
+      if (!target || target.status !== 'open') {
+        throw new ApiError('conflict', 'This review is no longer open');
+      }
+      let changed = 0;
+      for (const d of body.decisions) {
+        if (!d || typeof d !== 'object') throw badRequest('each decision must be an object');
+        if (typeof d.candidateId !== 'string') throw badRequest('each decision needs a candidateId');
+        if (d.decision !== 'accepted' && d.decision !== 'rejected' && d.decision !== 'pending') {
+          throw badRequest('decision must be accepted, rejected or pending');
+        }
+        const candidate = target.candidates.find((c) => c.id === d.candidateId);
+        // A bad candidate id is a client bug, not a 404 for the whole review:
+        // the review exists and the caller owns it.
+        if (!candidate) throw badRequest(`no candidate ${JSON.stringify(d.candidateId)} in this review`);
+        if (candidate.decision !== d.decision) {
+          candidate.decision = d.decision;
+          changed++;
+        }
+      }
+      target.updatedAt = at;
+      audit.append({
+        at, actorId: caller.keyRecord.id, orgId: caller.org.id, action: 'review.decided',
+        target: target.id, outcome: 'success', meta: { changed, decisions: body.decisions.length },
+      });
+      return target;
+    });
+
+    return { body: successEnvelope(publicReview(applied)) };
+  });
+
+  route('POST', /^\/v1\/reviews\/([^/]+)\/apply$/, async (ctx) => {
+    const caller = requireCaller(ctx.req);
+    requireReviewFeature(caller);
+    checkRate(caller.keyRecord.id);
+
+    const review = ownedReview(ctx.params[0], caller.org.id);
+    if (review.status !== 'open') {
+      throw new ApiError('conflict', `This review is ${review.status} and cannot be applied again`);
+    }
+
+    const accepted = review.candidates.filter((c) => c.decision === 'accepted');
+    if (accepted.length === 0) {
+      throw badRequest('nothing accepted: mark at least one candidate accepted before applying');
+    }
+
+    const bytes = await readFile(objectPath(review.documentId));
+    const view = new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const { terms, missing } = await literalsForFindings(view, { types: review.types }, accepted);
+    if (missing.length > 0) {
+      // Refuse rather than redact a nearby string. A candidate that does not
+      // resolve means the stored offsets no longer describe this document, and
+      // guessing at the replacement would delete text no human approved.
+      await store.mutate((state) => {
+        audit.append({
+          at: now(), actorId: caller.keyRecord.id, orgId: caller.org.id, action: 'review.apply',
+          target: review.id, outcome: 'failure',
+          meta: { reason: 'candidates_unresolved', missing: missing.length },
+        });
+        return true;
+      });
+      throw new ApiError('conflict',
+        'The document no longer matches this review; no output was produced. Re-run discovery.');
+    }
+
+    const at = now();
+    const period = periodFor(at);
+    const job = await enqueueRedaction(caller, review.documentId,
+      { terms, patterns: [], rects: [], caseSensitive: true, pdfjs: true }, at, period);
+
+    await store.mutate((state) => {
+      const target = state.reviews[review.id];
+      if (target) {
+        target.status = 'applied';
+        target.appliedJobId = job.id;
+        target.appliedAt = at;
+        target.updatedAt = at;
+      }
+      recordUsage(state, caller.org.id, period, { documents: 1 });
+      audit.append({
+        at, actorId: caller.keyRecord.id, orgId: caller.org.id, action: 'review.apply',
+        target: review.id, outcome: 'success',
+        meta: { jobId: job.id, documentId: review.documentId, terms: terms.length },
+      });
+      return true;
+    });
+
+    return { status: 202, body: successEnvelope({ review: publicReview(store.state.reviews[review.id]), job: publicJob(store.state.jobs[job.id]) }) };
   });
 
   // ---- audit / usage / pricing / billing ----------------------------------

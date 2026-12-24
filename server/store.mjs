@@ -28,6 +28,7 @@ function emptyState() {
     audit: [],
     usage: {},
     idempotency: {},
+    reviews: {},
   };
 }
 
