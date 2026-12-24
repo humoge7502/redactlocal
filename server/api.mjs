@@ -1,0 +1,736 @@
+// The Enterprise HTTP API.
+//
+// Design constraints, in order of importance:
+//
+//   1. No document content in any log, error, audit entry or response body —
+//      except the explicit document-download endpoint, for the owning tenant.
+//   2. A verdict is never softened. If the engine says FAILED, the job fails and
+//      no output object is written. If a check did not run, the report says so.
+//   3. Tenancy is checked at the point of lookup. A cross-tenant read returns
+//      404 rather than 403, so the API never confirms that an identifier exists
+//      in someone else's workspace.
+//   4. Request bodies are bounded while they are being read. Measuring after a
+//      buffer is allocated lets the caller size the allocation.
+//
+// Uploads are two-step — bytes to /v1/documents, then a JSON selection that
+// references the returned content hash — rather than base64 inside JSON or
+// multipart. Base64 inflates a 40 MiB document by a third and drags it through
+// a JSON parser; multipart would need a parser dependency running next to
+// confidential bytes.
+//
+// Deliberately zero third-party dependencies.
+
+import { createServer } from 'node:http';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { randomBytes } from 'node:crypto';
+import { join } from 'node:path';
+
+import { runRedaction, runDiscovery } from './runner.mjs';
+import { authenticate, hasPermission, mintKey, PERMISSION, ROLE } from './auth.mjs';
+import { createAuditLog } from './audit.mjs';
+import { assertQuota, periodFor, recordUsage, usageFor } from './metering.mjs';
+import {
+  ApiError, ERROR_STATUS, badRequest, forbidden, notFound, notEntitled, successEnvelope, errorEnvelope,
+} from './errors.mjs';
+import { FEATURES, isEntitled, publicPricing } from '../config/editions.mjs';
+import { documentIdentifier, renderReportText } from '../src/verify/report.js';
+import { ENGINE_VERSION, POLICY_VERSION } from '../src/version.js';
+import { LIMITS } from '../src/limits.js';
+
+const JSON_LIMIT = 1 << 20;
+/** Generous default for a document upload; the entitlement's own ceiling wins. */
+const DOCUMENT_LIMIT = Math.min(64 << 20, LIMITS.maxInputBytes);
+const HASH = /^[0-9a-f]{64}$/;
+const RATE_WINDOW_MS = 60_000;
+const RATE_MAX_REQUESTS = 600;
+
+function readBody(req, limit) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks = [];
+    let settled = false;
+    const done = (fn, value) => { if (!settled) { settled = true; fn(value); } };
+    req.on('data', (chunk) => {
+      if (settled) return;
+      size += chunk.length;
+      if (size > limit) {
+        // Destroy rather than drain: a client that overshot does not get to keep
+        // streaming into a socket nobody will read.
+        done(reject, new ApiError('payload_too_large',
+          `Request body exceeds the ${limit}-byte limit for this endpoint`));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => done(resolve, Buffer.concat(chunks)));
+    req.on('error', (err) => done(reject, err));
+  });
+}
+
+async function readJSON(req) {
+  const type = String(req.headers['content-type'] || '');
+  if (type && !/^application\/json\b/i.test(type)) {
+    throw new ApiError('unsupported_media_type', 'This endpoint accepts application/json only');
+  }
+  const body = await readBody(req, JSON_LIMIT);
+  if (body.length === 0) return {};
+  try {
+    const parsed = JSON.parse(body.toString('utf8'));
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('not an object');
+    }
+    return parsed;
+  } catch {
+    throw badRequest('Request body is not a valid JSON object');
+  }
+}
+
+function bearer(req) {
+  const m = /^Bearer\s+(.+)$/i.exec(String(req.headers.authorization || ''));
+  return m ? m[1].trim() : null;
+}
+
+function assertFinite(value, what) {
+  if (typeof value === 'number' && !Number.isFinite(value)) {
+    throw badRequest(`${what} must be a finite number`);
+  }
+}
+
+/**
+ * Validate a selection into the engine's vocabulary.
+ *
+ * Regexes are compiled at the boundary so a malformed pattern is a 400 here
+ * rather than an exception inside a job.
+ */
+function parseSelection(body) {
+  const terms = [];
+  if (body.terms !== undefined) {
+    if (!Array.isArray(body.terms)) throw badRequest('terms must be an array of strings');
+    for (const t of body.terms) {
+      if (typeof t !== 'string' || t.trim() === '') throw badRequest('each term must be a non-empty string');
+      terms.push(t);
+    }
+  }
+
+  const patterns = [];
+  if (body.patterns !== undefined) {
+    if (!Array.isArray(body.patterns)) throw badRequest('patterns must be an array of strings');
+    for (const source of body.patterns) {
+      if (typeof source !== 'string' || source === '') throw badRequest('each pattern must be a non-empty string');
+      try {
+        patterns.push(new RegExp(source));
+      } catch (err) {
+        // The pattern is caller-supplied and not secret; the message is safe.
+        throw badRequest(`a pattern is not a valid regular expression: ${err.message}`);
+      }
+    }
+  }
+
+  const rects = [];
+  if (body.rects !== undefined) {
+    if (!Array.isArray(body.rects)) throw badRequest('rects must be an array');
+    for (const r of body.rects) {
+      if (!r || typeof r !== 'object') throw badRequest('each rect must be an object');
+      const page = r.page ?? 1;
+      if (!Number.isInteger(page) || page < 1) throw badRequest('rect.page must be a 1-based integer');
+      const { x, y, w, h } = r;
+      for (const [name, value] of [['x', x], ['y', y], ['w', w], ['h', h]]) {
+        assertFinite(value, `rect.${name}`);
+        if (typeof value !== 'number') throw badRequest(`rect.${name} must be a number`);
+      }
+      if (w <= 0 || h <= 0) throw badRequest('rect.w and rect.h must be positive');
+      rects.push({ page, rect: { x, y, w, h } });
+    }
+  }
+
+  if (terms.length === 0 && patterns.length === 0 && rects.length === 0) {
+    throw badRequest('nothing selected: provide at least one of terms, patterns or rects');
+  }
+  if (body.caseSensitive !== undefined && typeof body.caseSensitive !== 'boolean') {
+    throw badRequest('caseSensitive must be a boolean');
+  }
+  if (body.pdfjs !== undefined && typeof body.pdfjs !== 'boolean') {
+    throw badRequest('pdfjs must be a boolean');
+  }
+
+  return {
+    terms,
+    patterns,
+    rects,
+    caseSensitive: body.caseSensitive !== false,
+    pdfjs: body.pdfjs !== false,
+  };
+}
+
+function assertPdf(bytes) {
+  if (bytes.length === 0) throw badRequest('The request body is empty');
+  const head = bytes.subarray(0, Math.min(bytes.length, 1024)).toString('latin1');
+  if (!head.includes('%PDF-')) {
+    throw new ApiError('unsupported_media_type', 'The uploaded file does not look like a PDF');
+  }
+}
+
+/** Job shape safe to return: no selection, no bytes, no internals. */
+function publicJob(job) {
+  return {
+    id: job.id,
+    kind: job.kind,
+    status: job.status,
+    createdAt: job.createdAt,
+    updatedAt: job.updatedAt,
+    startedAt: job.startedAt ?? null,
+    finishedAt: job.finishedAt ?? null,
+    inputBytes: job.inputBytes ?? null,
+    result: job.result ?? null,
+    error: job.error ?? null,
+    report: job.report
+      ? {
+        status: job.report.status,
+        documentId: job.report.documentId,
+        sourceDocumentId: job.report.sourceDocumentId,
+        timestamp: job.report.timestamp,
+        engineVersion: job.report.engineVersion,
+        policyVersion: job.report.policyVersion,
+        summary: job.report.summary,
+        checks: job.report.checks,
+        unsupported: job.report.unsupported,
+        warnings: job.report.warnings,
+      }
+      : null,
+  };
+}
+
+/**
+ * Build the API. Nothing listens until the caller awaits `listen()`.
+ */
+export function createApi({
+  store,
+  queue,
+  entitlements,
+  pricing,
+  billing,
+  now = () => new Date().toISOString(),
+  version = { engine: ENGINE_VERSION, policy: POLICY_VERSION },
+  allowRegistration = false,
+}) {
+  const audit = createAuditLog(store);
+  const rate = new Map();
+
+  function requireCaller(req) {
+    const presented = bearer(req);
+    if (!presented) throw new ApiError('unauthorized', 'A bearer API key is required');
+    const caller = authenticate(store.state, presented);
+    if (!caller) throw new ApiError('unauthorized', 'The API key is not valid');
+    return caller;
+  }
+
+  function requirePermission(caller, permission) {
+    if (!hasPermission(caller.keyRecord.role, permission)) {
+      throw forbidden(`This key's role (${caller.keyRecord.role}) lacks ${permission}`);
+    }
+  }
+
+  function requireFeature(feature) {
+    if (!isEntitled(entitlements, feature)) throw notEntitled(feature);
+  }
+
+  /**
+   * Fixed-window limiter keyed by API key id. In-memory on purpose: a shared
+   * counter would be a dependency, and a single process is the deployment shape
+   * this store already assumes.
+   */
+  function checkRate(keyId) {
+    const at = Date.now();
+    const bucket = rate.get(keyId);
+    if (!bucket || at - bucket.start >= RATE_WINDOW_MS) {
+      rate.set(keyId, { start: at, count: 1 });
+      return;
+    }
+    bucket.count += 1;
+    if (bucket.count > RATE_MAX_REQUESTS) {
+      throw new ApiError('rate_limited',
+        `Rate limit of ${RATE_MAX_REQUESTS} requests per minute exceeded`,
+        { headers: { 'retry-after': String(Math.ceil((bucket.start + RATE_WINDOW_MS - at) / 1000)) } });
+    }
+  }
+
+  async function putObject(bytes) {
+    const id = await documentIdentifier(bytes);
+    if (!id) throw new ApiError('internal', 'Could not compute a document identifier');
+    const path = join(store.objectsDir, `${id}.pdf`);
+    try {
+      await readFile(path);
+    } catch {
+      await mkdir(store.objectsDir, { recursive: true });
+      await writeFile(path, bytes);
+    }
+    return id;
+  }
+
+  function objectPath(id) {
+    // Content ids are SHA-256 hex by construction; refusing anything else means
+    // a crafted id can never escape the objects directory.
+    if (!HASH.test(String(id))) throw notFound('No such document');
+    return join(store.objectsDir, `${id}.pdf`);
+  }
+
+  /**
+   * Ownership key for a document record.
+   *
+   * Object bytes are content-addressed and shared, but a *record* is per tenant:
+   * two organisations that happen to hold the same file get the same hash and
+   * the same bytes on disk, and neither may learn that the other uploaded it.
+   * A single global map here would make the second uploader's download 404 —
+   * or, worse, resolve to the first uploader's record.
+   */
+  const docKey = (orgId, id) => `${orgId}:${id}`;
+
+  /** Resolve a document the caller's organisation owns, or 404. */
+  function ownedDocument(id, orgId) {
+    const record = store.state.documents[docKey(orgId, id)];
+    if (!record) throw notFound('No such document');
+    return record;
+  }
+
+  /**
+   * Write the artefacts of a successful job before its success is committed.
+   *
+   * The job's `result.outputId` is the SHA-256 of the redacted bytes, so a
+   * succeeded job that never stored those bytes hands the customer an id for a
+   * download that cannot exist. Registering the hook here — rather than in the
+   * entry point — means every construction path gets it, including the tests.
+   *
+   * A throw propagates out of the queue's executor and fails the job. That is
+   * the right ranking: an honest failure beats a `succeeded` pointer to nothing.
+   */
+  if (queue && typeof queue.setOnComplete === 'function') {
+    queue.setOnComplete(async (job, outcome) => {
+      const bytes = outcome && outcome.outputBytes;
+      if (!bytes || bytes.length === 0) {
+        throw new ApiError('internal', 'The job reported success without producing output bytes');
+      }
+      const id = await putObject(bytes);
+      const claimed = outcome.result && outcome.result.outputId;
+      if (claimed && claimed !== id) {
+        // report.documentId is defined as the SHA-256 of the output bytes; if
+        // the two disagree, one of them is lying about which file this is.
+        throw new ApiError('internal', 'The output identifier does not match the stored artefact');
+      }
+      const at = now();
+      await store.mutate((state) => {
+        const key = docKey(job.orgId, id);
+        if (!state.documents[key]) {
+          state.documents[key] = {
+            id, orgId: job.orgId, bytes: bytes.length, createdAt: at, jobs: 0,
+            derived: true, sourceDocumentId: job.documentId ?? null,
+          };
+        }
+        audit.append({
+          at, actorId: job.actorId, orgId: job.orgId, action: 'document.derived',
+          target: id, outcome: 'success',
+          meta: { jobId: job.id, bytes: bytes.length, sourceDocumentId: job.documentId ?? null },
+        });
+        return true;
+      });
+    });
+  }
+
+  /**
+   * Map a metering refusal onto the HTTP vocabulary.
+   *
+   * assertQuota predates the HTTP layer and throws a bare Error carrying only a
+   * code. Unrecognised, dispatch would demote it to 500 "internal", telling a
+   * customer the server broke when in fact their quota is full — and the message
+   * would be swallowed, so they would have nothing to act on.
+   */
+  function quotaWrapped(err) {
+    if (err instanceof ApiError) return err;
+    if (err && err.code && ERROR_STATUS[err.code] !== undefined) {
+      return new ApiError(err.code, err.message);
+    }
+    return null;
+  }
+
+  function enqueueRedaction(caller, documentId, selection, at, period) {
+    const record = ownedDocument(documentId, caller.org.id);
+    return readFile(objectPath(documentId)).then(async (bytes) => {
+      const bytesView = new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      try {
+        assertQuota(store.state, caller.org.id, period, 1, entitlements.includedRedactionsPerMonth);
+      } catch (err) {
+        throw quotaWrapped(err) || err;
+      }
+      const job = await queue.enqueue({
+        orgId: caller.org.id,
+        actorId: caller.keyRecord.id,
+        kind: 'redaction',
+        inputBytes: bytesView.length,
+        documentId,
+      }, { bytes: bytesView, selection });
+      record.jobs = (record.jobs || 0) + 1;
+      return job;
+    });
+  }
+
+  const routes = [];
+  const route = (method, pattern, handler) => routes.push({ method, pattern, handler });
+
+  // ---- health -------------------------------------------------------------
+  route('GET', /^\/healthz$/, async () => ({
+    body: { status: 'ok', engineVersion: version.engine, policyVersion: version.policy },
+  }));
+
+  // ---- bootstrap ----------------------------------------------------------
+  route('POST', /^\/v1\/orgs$/, async (ctx) => {
+    if (!allowRegistration) {
+      throw new ApiError('not_implemented',
+        'Self-service registration is disabled on this deployment; provision an organisation out of band');
+    }
+    requireFeature(FEATURES.API);
+    const body = await readJSON(ctx.req);
+    const name = typeof body.name === 'string' ? body.name.trim() : '';
+    if (!name || name.length > 200) throw badRequest('name is required (max 200 characters)');
+
+    const minted = mintKey();
+    const orgId = `org_${randomBytes(9).toString('base64url')}`;
+    const at = now();
+    const created = await store.mutate((state) => {
+      if (Object.keys(state.orgs).length > 0) {
+        throw new ApiError('conflict',
+          'This deployment already has an organisation; self-service registration is closed');
+      }
+      state.orgs[orgId] = { id: orgId, name, edition: entitlements.edition, createdAt: at };
+      state.keys[minted.id] = {
+        id: minted.id, orgId, role: ROLE.OWNER, label: 'bootstrap',
+        salt: minted.salt, hash: minted.hash, createdAt: at,
+      };
+      audit.append({ at, actorId: minted.id, orgId, action: 'org.created', target: orgId, outcome: 'success', meta: { name } });
+      return { orgId, keyId: minted.id };
+    });
+    // The plaintext key exists in memory for exactly this response.
+    return { status: 201, body: successEnvelope({ ...created, apiKey: minted.plaintext }) };
+  });
+
+  // ---- keys ---------------------------------------------------------------
+  route('GET', /^\/v1\/keys$/, async (ctx) => {
+    const caller = requireCaller(ctx.req);
+    requirePermission(caller, PERMISSION.KEY_MANAGE);
+    const keys = Object.values(store.state.keys)
+      .filter((k) => k.orgId === caller.org.id)
+      .map((k) => ({ id: k.id, role: k.role, label: k.label, createdAt: k.createdAt, revokedAt: k.revokedAt ?? null }));
+    return { body: successEnvelope(keys) };
+  });
+
+  route('POST', /^\/v1\/keys$/, async (ctx) => {
+    const caller = requireCaller(ctx.req);
+    requirePermission(caller, PERMISSION.KEY_MANAGE);
+    const body = await readJSON(ctx.req);
+    const role = body.role ?? ROLE.ANALYST;
+    if (!Object.values(ROLE).includes(role)) throw badRequest(`role must be one of ${Object.values(ROLE).join(', ')}`);
+    // Only an owner may mint an owner, or an admin escalates by proxy.
+    if (role === ROLE.OWNER && caller.keyRecord.role !== ROLE.OWNER) {
+      throw forbidden('Only an owner may create another owner key');
+    }
+    const label = typeof body.label === 'string' ? body.label.slice(0, 200) : '';
+    const minted = mintKey();
+    const at = now();
+    await store.mutate((state) => {
+      state.keys[minted.id] = {
+        id: minted.id, orgId: caller.org.id, role, label,
+        salt: minted.salt, hash: minted.hash, createdAt: at,
+      };
+      audit.append({ at, actorId: caller.keyRecord.id, orgId: caller.org.id, action: 'key.created', target: minted.id, outcome: 'success', meta: { role, label } });
+    });
+    return { status: 201, body: successEnvelope({ id: minted.id, role, label, apiKey: minted.plaintext }) };
+  });
+
+  route('DELETE', /^\/v1\/keys\/([^/]+)$/, async (ctx) => {
+    const caller = requireCaller(ctx.req);
+    requirePermission(caller, PERMISSION.KEY_MANAGE);
+    const id = ctx.params[0];
+    const at = now();
+    const result = await store.mutate((state) => {
+      const target = state.keys[id];
+      if (!target || target.orgId !== caller.org.id) return null;
+      if (target.id === caller.keyRecord.id) throw badRequest('A key cannot revoke itself; use another key');
+      target.revokedAt = at;
+      audit.append({ at, actorId: caller.keyRecord.id, orgId: caller.org.id, action: 'key.revoked', target: id, outcome: 'success', meta: {} });
+      return { revoked: true };
+    });
+    if (!result) throw notFound('No such key');
+    return { body: successEnvelope(result) };
+  });
+
+  // ---- documents ----------------------------------------------------------
+  route('POST', /^\/v1\/documents$/, async (ctx) => {
+    const caller = requireCaller(ctx.req);
+    requirePermission(caller, PERMISSION.DOCUMENT_WRITE);
+    requireFeature(FEATURES.API);
+    checkRate(caller.keyRecord.id);
+
+    const type = String(ctx.req.headers['content-type'] || '');
+    if (type && !/^application\/pdf\b/i.test(type)) {
+      throw new ApiError('unsupported_media_type', 'Upload the PDF as application/pdf');
+    }
+    const limit = Math.min(entitlements.maxInputBytes, DOCUMENT_LIMIT);
+    const bytes = await readBody(ctx.req, limit);
+    assertPdf(bytes);
+
+    const id = await putObject(bytes);
+    const at = now();
+    const key = docKey(caller.org.id, id);
+    await store.mutate((state) => {
+      const existing = state.documents[key];
+      if (existing) return false; // same bytes, same owner — nothing to record
+      state.documents[key] = {
+        id, orgId: caller.org.id, bytes: bytes.length, createdAt: at, jobs: 0,
+      };
+      recordUsage(state, caller.org.id, periodFor(at), { bytes: bytes.length });
+      audit.append({ at, actorId: caller.keyRecord.id, orgId: caller.org.id, action: 'document.uploaded', target: id, outcome: 'success', meta: { bytes: bytes.length } });
+      return true;
+    });
+    return { status: 201, body: successEnvelope({ documentId: id, bytes: bytes.length }) };
+  });
+
+  route('GET', /^\/v1\/documents\/([^/]+)$/, async (ctx) => {
+    const caller = requireCaller(ctx.req);
+    requirePermission(caller, PERMISSION.DOCUMENT_READ);
+    const id = ctx.params[0];
+    ownedDocument(id, caller.org.id);
+    const bytes = await readFile(objectPath(id));
+    return {
+      raw: bytes,
+      headers: { 'content-type': 'application/pdf', 'content-length': String(bytes.length) },
+    };
+  });
+
+  // ---- redaction jobs -----------------------------------------------------
+  route('POST', /^\/v1\/redactions$/, async (ctx) => {
+    const caller = requireCaller(ctx.req);
+    requirePermission(caller, PERMISSION.DOCUMENT_WRITE);
+    requireFeature(FEATURES.API);
+    checkRate(caller.keyRecord.id);
+
+    const idem = ctx.req.headers['idempotency-key'];
+    if (idem !== undefined && (typeof idem !== 'string' || idem.length > 200)) {
+      throw badRequest('Idempotency-Key must be at most 200 characters');
+    }
+    if (idem) {
+      const prior = store.state.idempotency[`${caller.org.id}:${idem}`];
+      const job = prior ? store.state.jobs[prior] : null;
+      if (job) return { body: successEnvelope(publicJob(job)) };
+    }
+
+    const body = await readJSON(ctx.req);
+    const documentId = body.documentId;
+    if (typeof documentId !== 'string' || !HASH.test(documentId)) {
+      throw badRequest('documentId is required and must be the id returned by POST /v1/documents');
+    }
+    ownedDocument(documentId, caller.org.id);
+    const selection = parseSelection(body);
+    const at = now();
+    const period = periodFor(at);
+
+    const job = await enqueueRedaction(caller, documentId, selection, at, period);
+    await store.mutate((state) => {
+      if (idem) state.idempotency[`${caller.org.id}:${idem}`] = job.id;
+      recordUsage(state, caller.org.id, period, { documents: 1 });
+      audit.append({
+        at, actorId: caller.keyRecord.id, orgId: caller.org.id, action: 'redaction.enqueued',
+        target: job.id, outcome: 'success',
+        meta: { documentId, terms: selection.terms.length, patterns: selection.patterns.length, rects: selection.rects.length },
+      });
+      return true;
+    });
+    return { status: 202, body: successEnvelope(publicJob(store.state.jobs[job.id])) };
+  });
+
+  route('GET', /^\/v1\/jobs$/, async (ctx) => {
+    const caller = requireCaller(ctx.req);
+    requirePermission(caller, PERMISSION.DOCUMENT_READ);
+    const limit = Math.min(Math.max(Number(ctx.url.searchParams.get('limit')) || 50, 1), 200);
+    const status = ctx.url.searchParams.get('status');
+    const mine = Object.values(store.state.jobs)
+      .filter((j) => j.orgId === caller.org.id && (!status || j.status === status))
+      .sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1));
+    return {
+      body: successEnvelope(mine.slice(0, limit).map(publicJob), { total: mine.length, limit }),
+    };
+  });
+
+  route('GET', /^\/v1\/jobs\/([^/]+)$/, async (ctx) => {
+    const caller = requireCaller(ctx.req);
+    requirePermission(caller, PERMISSION.DOCUMENT_READ);
+    const job = queue.get(ctx.params[0], caller.org.id);
+    if (!job) throw notFound('No such job');
+    return { body: successEnvelope(publicJob(job)) };
+  });
+
+  route('GET', /^\/v1\/jobs\/([^/]+)\/report$/, async (ctx) => {
+    const caller = requireCaller(ctx.req);
+    requirePermission(caller, PERMISSION.REPORT_READ);
+    const job = queue.get(ctx.params[0], caller.org.id);
+    if (!job) throw notFound('No such job');
+    if (!job.report) throw notFound('This job has no report yet');
+    if (ctx.url.searchParams.get('format') === 'text') {
+      return { raw: Buffer.from(renderReportText(job.report) + '\n', 'utf8'), headers: { 'content-type': 'text/plain; charset=utf-8' } };
+    }
+    return { body: successEnvelope(job.report) };
+  });
+
+  // ---- discovery ----------------------------------------------------------
+  route('POST', /^\/v1\/discoveries$/, async (ctx) => {
+    const caller = requireCaller(ctx.req);
+    requirePermission(caller, PERMISSION.DOCUMENT_WRITE);
+    requireFeature(FEATURES.PII_DISCOVERY);
+    checkRate(caller.keyRecord.id);
+
+    const body = await readJSON(ctx.req);
+    const documentId = body.documentId;
+    if (typeof documentId !== 'string' || !HASH.test(documentId)) {
+      throw badRequest('documentId is required');
+    }
+    ownedDocument(documentId, caller.org.id);
+    if (body.types !== undefined && !Array.isArray(body.types)) throw badRequest('types must be an array');
+
+    const bytes = await readFile(objectPath(documentId));
+    const view = new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const at = now();
+    const found = await runDiscovery(view, { types: body.types });
+    await store.mutate((state) => {
+      audit.append({
+        at, actorId: caller.keyRecord.id, orgId: caller.org.id, action: 'discovery.run',
+        target: documentId, outcome: 'success', meta: { findings: found.findings.length },
+      });
+      return true;
+    });
+    return { body: successEnvelope(found) };
+  });
+
+  // ---- audit / usage / pricing / billing ----------------------------------
+  route('GET', /^\/v1\/audit$/, async (ctx) => {
+    const caller = requireCaller(ctx.req);
+    requirePermission(caller, PERMISSION.AUDIT_READ);
+    requireFeature(FEATURES.AUDIT_LOG);
+    const limit = Math.min(Math.max(Number(ctx.url.searchParams.get('limit')) || 50, 1), 500);
+    const offset = Math.max(Number(ctx.url.searchParams.get('offset')) || 0, 0);
+    const page = audit.page(caller.org.id, { limit, offset });
+    return {
+      body: successEnvelope({ entries: page.entries, chain: { verified: audit.verify().ok, total: page.total } },
+        { total: page.total, limit, offset }),
+    };
+  });
+
+  route('GET', /^\/v1\/usage$/, async (ctx) => {
+    const caller = requireCaller(ctx.req);
+    requirePermission(caller, PERMISSION.BILLING_READ);
+    const period = periodFor(now());
+    const usage = usageFor(store.state, caller.org.id, period);
+    return {
+      body: successEnvelope({
+        period,
+        documents: usage.documents,
+        bytes: usage.bytes,
+        includedRedactionsPerMonth: entitlements.includedRedactionsPerMonth,
+        // Infinity does not survive JSON.stringify; say so rather than emit null.
+        unlimited: !Number.isFinite(entitlements.includedRedactionsPerMonth),
+      }),
+    };
+  });
+
+  route('GET', /^\/v1\/pricing$/, async (ctx) => {
+    requireCaller(ctx.req);
+    return { body: successEnvelope(publicPricing(pricing, entitlements.edition)) };
+  });
+
+  route('GET', /^\/v1\/billing$/, async (ctx) => {
+    const caller = requireCaller(ctx.req);
+    requirePermission(caller, PERMISSION.BILLING_READ);
+    return { body: successEnvelope(billing.describe()) };
+  });
+
+  route('GET', /^\/v1\/capabilities$/, async (ctx) => {
+    requireCaller(ctx.req);
+    return {
+      body: successEnvelope({
+        edition: entitlements.edition,
+        features: [...entitlements.features],
+        maxInputBytes: entitlements.maxInputBytes,
+        maxPagesPerJob: entitlements.maxPagesPerJob,
+        batchMaxFiles: entitlements.batchMaxFiles,
+        // OCR is entitled as a capability but no provider ships with this
+        // build, so check 9 stays INCOMPLETE on image-bearing documents.
+        ocrProvider: false,
+        verificationChecks: 14,
+        engineVersion: version.engine,
+        policyVersion: version.policy,
+      }),
+    };
+  });
+
+  // ---- dispatch -----------------------------------------------------------
+  async function dispatch(req, res, requestId) {
+    const url = new URL(req.url, 'http://localhost');
+    const send = (status, payload, headers) => {
+      const body = Buffer.isBuffer(payload) ? payload : Buffer.from(JSON.stringify(payload), 'utf8');
+      res.writeHead(status, {
+        'content-type': 'application/json; charset=utf-8',
+        'cache-control': 'no-store',
+        'x-request-id': requestId,
+        ...(headers || {}),
+      });
+      res.end(body);
+    };
+
+    const matched = routes.find((r) => r.method === req.method && r.pattern.test(url.pathname));
+    if (!matched) {
+      send(404, errorEnvelope(notFound(`No route for ${req.method} ${url.pathname}`), requestId));
+      return;
+    }
+    const m = matched.pattern.exec(url.pathname);
+    try {
+      const result = await matched.handler({ req, res, url, params: m.slice(1) });
+      if (result.raw) {
+        send(result.status ?? 200, result.raw, result.headers);
+        return;
+      }
+      send(result.status ?? 200, result.body, result.headers);
+    } catch (err) {
+      const status = err instanceof ApiError ? err.status : 500;
+      // Only an ApiError's message is known to be server-composed; anything else
+      // is reported generically, because an unexpected exception's text could
+      // carry document content.
+      send(status, errorEnvelope(err, requestId), err instanceof ApiError ? err.headers : undefined);
+    }
+  }
+
+  let seq = 0;
+  const server = createServer((req, res) => {
+    const id = `req_${process.pid.toString(36)}${(seq++).toString(36)}${randomBytes(4).toString('hex')}`;
+    dispatch(req, res, id).catch(() => {
+      if (!res.headersSent) {
+        res.writeHead(500, { 'content-type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify(errorEnvelope(new ApiError('internal', 'An internal error occurred'), id)));
+      }
+    });
+  });
+
+  return {
+    server,
+    routes,
+    /** Listen on an ephemeral port when `port` is 0. Resolves with the address. */
+    listen(port = 0, host = '127.0.0.1') {
+      return new Promise((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(port, host, () => {
+          server.removeListener('error', reject);
+          resolve(server.address());
+        });
+      });
+    },
+    close() {
+      return new Promise((resolve) => server.close(() => resolve()));
+    },
+  };
+}

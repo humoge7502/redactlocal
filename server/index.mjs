@@ -1,0 +1,125 @@
+// Process entry point for the Enterprise API.
+//
+// Configuration is environment-driven so a deployment never needs a code edit:
+//
+//   REDACTLOCAL_PORT       listen port (default 8787)
+//   REDACTLOCAL_HOST       bind address (default 127.0.0.1 — loopback only)
+//   REDACTLOCAL_DATA       data directory (default ./data)
+//   REDACTLOCAL_EDITION    community | enterprise (default community)
+//   REDACTLOCAL_ALLOW_REG  "1" to enable one-shot organisation bootstrap
+//   REDACTLOCAL_CONCURRENCY  redaction jobs run at once (default 1)
+//
+// The default bind address is loopback on purpose. Binding 0.0.0.0 by default
+// would put an unauthenticated bootstrap endpoint on the network the moment
+// somebody runs the server to try it out.
+//
+// The default edition is community, which is not entitled to the API. A
+// deployment must state that it is an Enterprise deployment. That is the
+// difference between a server that is off and one that is on by accident.
+
+import process from 'node:process';
+import { join } from 'node:path';
+
+import { createApi } from './api.mjs';
+import { JsonStore } from './store.mjs';
+import { createQueue } from './jobs.mjs';
+import { createBilling } from './billing.mjs';
+import { entitlementsFor, loadPricing, EDITIONS } from '../config/editions.mjs';
+import { runRedaction } from './runner.mjs';
+
+const PORT = Number(process.env.REDACTLOCAL_PORT ?? 8787);
+const HOST = process.env.REDACTLOCAL_HOST ?? '127.0.0.1';
+const DATA_DIR = process.env.REDACTLOCAL_DATA ?? join(process.cwd(), 'data');
+const EDITION = process.env.REDACTLOCAL_EDITION === EDITIONS.ENTERPRISE
+  ? EDITIONS.ENTERPRISE
+  : EDITIONS.COMMUNITY;
+const ALLOW_REGISTRATION = process.env.REDACTLOCAL_ALLOW_REG === '1';
+const CONCURRENCY = Number(process.env.REDACTLOCAL_CONCURRENCY ?? 1);
+
+if (!Number.isInteger(PORT) || PORT < 1 || PORT > 65535) {
+  process.stderr.write(
+    `error: REDACTLOCAL_PORT must be an integer 1-65535, got ${JSON.stringify(process.env.REDACTLOCAL_PORT)}\n`,
+  );
+  process.exit(64);
+}
+if (!Number.isInteger(CONCURRENCY) || CONCURRENCY < 1 || CONCURRENCY > 32) {
+  process.stderr.write(
+    `error: REDACTLOCAL_CONCURRENCY must be an integer 1-32, got ${JSON.stringify(process.env.REDACTLOCAL_CONCURRENCY)}\n`,
+  );
+  process.exit(64);
+}
+
+/**
+ * Adapt the queue's (job, payload) contract to the runner functions.
+ *
+ * The split matters: the queue knows when to run something, the runner knows
+ * how. Keeping them apart is also what lets the queue hold the redaction terms
+ * in memory only — the persisted job record never contains a selection.
+ */
+function jobRunner(job, payload) {
+  if (job.kind === 'redaction') {
+    return runRedaction(payload.bytes, payload.selection);
+  }
+  throw new Error(`unknown job kind ${JSON.stringify(job.kind)}`);
+}
+
+const pricing = loadPricing();
+const entitlements = entitlementsFor(EDITION);
+const store = await new JsonStore(DATA_DIR).init();
+const queue = createQueue({ store, runner: jobRunner, concurrency: CONCURRENCY });
+
+// Any job left mid-flight by a previous process has no selection to resume
+// from, so it is requeued and then fails honestly rather than silently
+// reporting success.
+const recovered = await queue.recover();
+
+const billing = createBilling({
+  adapter: process.env.REDACTLOCAL_BILLING_ADAPTER || null,
+  liveMode: process.env.REDACTLOCAL_BILLING_LIVE === 'true',
+  // No factory ships with this repo: live billing needs operator-supplied
+  // credentials, which is an approval decision, not a configuration default.
+  factory: null,
+});
+
+const api = createApi({
+  store,
+  queue,
+  entitlements,
+  pricing,
+  billing,
+  allowRegistration: ALLOW_REGISTRATION,
+});
+
+const address = await api.listen(PORT, HOST);
+
+process.stdout.write(
+  `RedactLocal API listening on http://${HOST}:${address.port} `
+  + `(edition: ${EDITION}, engine: ${entitlements.edition === EDITIONS.ENTERPRISE ? 'enterprise' : 'community'})\n`,
+);
+if (recovered > 0) {
+  process.stdout.write(`Requeued ${recovered} job(s) left over from a previous run.\n`);
+}
+if (ALLOW_REGISTRATION) {
+  process.stdout.write(
+    'Organisation bootstrap is ENABLED; it closes permanently after the first organisation exists.\n',
+  );
+}
+if (!entitlements.features.size && EDITION === EDITIONS.COMMUNITY) {
+  process.stdout.write(
+    'This edition is not entitled to the API; authenticated routes will return feature_not_entitled.\n',
+  );
+}
+
+let closing = false;
+async function shutdown(signal) {
+  if (closing) return;
+  closing = true;
+  process.stdout.write(`\n${signal} received; shutting down\n`);
+  await api.close().catch(() => {});
+  // In-flight job state must reach disk before the process goes.
+  await queue.drain(5000).catch(() => {});
+  await store.flush();
+  process.exit(0);
+}
+process.on('SIGINT', () => { void shutdown('SIGINT'); });
+process.on('SIGTERM', () => { void shutdown('SIGTERM'); });

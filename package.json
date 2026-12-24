@@ -1,6 +1,6 @@
 {
   "name": "redact-local",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "description": "Client-side PDF redaction that deletes text instead of covering it.",
@@ -8,7 +8,7 @@
     "redactlocal": "bin/redactlocal.mjs"
   },
   "scripts": {
-    "test": "node test/engine.test.mjs && node test/verify-negative.mjs && node test/full-pipeline.mjs && node test/image-redaction.mjs && node test/inline-image.mjs && node test/security.test.mjs && node test/cli.test.mjs",
+    "test": "node test/engine.test.mjs && node test/verify-negative.mjs && node test/full-pipeline.mjs && node test/image-redaction.mjs && node test/inline-image.mjs && node test/security.test.mjs && node test/cli.test.mjs && node test/api.test.mjs",
     "test:legacy": "node test/engine.test.mjs",
     "test:security": "node test/verify-negative.mjs && node test/full-pipeline.mjs && node test/image-redaction.mjs && node test/inline-image.mjs && node test/security.test.mjs"
   },

@@ -1,0 +1,434 @@
+// API contract test.
+//
+// This suite starts a real HTTP server on an ephemeral loopback port and drives
+// it with real requests. Nothing is stubbed between the socket and the engine:
+// a redaction here runs the same redactDocument() and verifyBytes() the CLI runs,
+// so a pass means the composition works, not that a mock agreed with itself.
+//
+// The assertions that matter most are the negative ones — a viewer key that
+// cannot write, a second tenant that gets 404 rather than 403, a quota that
+// refuses before any work starts, and a leaking document that produces no
+// output object.
+
+import { mkdtemp, rm, readdir } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import { createApi } from '../server/api.mjs';
+import { JsonStore } from '../server/store.mjs';
+import { createQueue } from '../server/jobs.mjs';
+import { createBilling } from '../server/billing.mjs';
+import { mintKey } from '../server/auth.mjs';
+import { runRedaction } from '../server/runner.mjs';
+import { entitlementsFor, loadPricing, EDITIONS, FEATURES } from '../config/editions.mjs';
+import { basicText, buildDoc, serializeDoc } from './helpers/fixtures.mjs';
+
+let problems = 0;
+let passed = 0;
+
+function check(name, condition, detail) {
+  if (condition) { passed++; return; }
+  problems++;
+  console.log(`FAIL  ${name}${detail ? ' — ' + detail : ''}`);
+}
+
+const dir = await mkdtemp(join(tmpdir(), 'redactlocal-api-'));
+const store = await new JsonStore(dir).init();
+
+/**
+ * Enterprise entitlements. Generous by default: the quota block runs against
+ * its own deployment with a one-document allowance, so the main organisation
+ * keeps enough headroom for the fail-closed test at the end.
+ */
+function entitlements(overrides = {}) {
+  return entitlementsFor(EDITIONS.ENTERPRISE, {
+    includedRedactionsPerMonth: 50,
+    ...overrides,
+  });
+}
+
+let ent = entitlements();
+const queue = createQueue({
+  store,
+  runner: (job, payload) => runRedaction(payload.bytes, payload.selection),
+  concurrency: 1,
+});
+const billing = createBilling({});
+let api = createApi({
+  store, queue, entitlements: ent, pricing: loadPricing(), billing, allowRegistration: true,
+});
+let address = await api.listen(0, '127.0.0.1');
+let base = `http://127.0.0.1:${address.port}`;
+
+async function call(method, path, { key, body, raw, headers = {}, baseUrl = base } = {}) {
+  const init = { method, headers: { ...headers } };
+  if (key) init.headers.authorization = `Bearer ${key}`;
+  if (raw !== undefined) { init.body = raw; init.headers['content-type'] = 'application/pdf'; }
+  else if (body !== undefined) {
+    init.body = JSON.stringify(body);
+    init.headers['content-type'] = 'application/json';
+  }
+  const res = await fetch(baseUrl + path, init);
+  const type = res.headers.get('content-type') || '';
+  const payload = type.includes('application/json')
+    ? await res.json()
+    : Buffer.from(await res.arrayBuffer());
+  return { status: res.status, body: payload, headers: res.headers };
+}
+
+try {
+  const text = basicText();
+  const secret = text.secrets[0];
+
+  // ---- 1. Health is unauthenticated and states the engine identity.
+  {
+    const r = await call('GET', '/healthz');
+    check('health returns 200', r.status === 200, `${r.status}`);
+    check('health reports the engine version',
+      typeof r.body.engineVersion === 'string' && r.body.engineVersion.length > 0);
+  }
+
+  // ---- 2. Every business route refuses an anonymous caller.
+  {
+    const r = await call('GET', '/v1/keys');
+    check('anonymous key listing is 401', r.status === 401, `${r.status}`);
+    const bad = await call('GET', '/v1/keys', { key: 'rlk_nope_nope' });
+    check('a malformed key is 401', bad.status === 401, `${bad.status}`);
+    check('the 401 does not leak a key id', !JSON.stringify(bad.body).includes('rlk_nope'));
+  }
+
+  // ---- 3. Bootstrap works once, then closes.
+  let ownerKey;
+  {
+    const r = await call('POST', '/v1/orgs', { body: { name: 'Acme Legal' } });
+    check('bootstrap creates an organisation', r.status === 201, `${r.status}`);
+    ownerKey = r.body?.data?.apiKey;
+    check('bootstrap returns a usable key once', typeof ownerKey === 'string' && ownerKey.startsWith('rlk_'),
+      JSON.stringify(r.body).slice(0, 200));
+
+    const again = await call('POST', '/v1/orgs', { body: { name: 'Intruder' } });
+    check('a second bootstrap is refused', again.status === 409, `${again.status}`);
+  }
+
+  // ---- 4. The key authenticates and can mint a restricted key.
+  let viewerKey;
+  let analystKey;
+  let adminKey;
+  {
+    const r = await call('GET', '/v1/keys', { key: ownerKey });
+    check('the owner may list keys', r.status === 200, `${r.status}`);
+    check('the listing never contains a key secret',
+      !JSON.stringify(r.body).includes(ownerKey));
+
+    const v = await call('POST', '/v1/keys', { key: ownerKey, body: { role: 'viewer', label: 'audit' } });
+    viewerKey = v.body?.data?.apiKey;
+    check('a viewer key can be minted', v.status === 201 && typeof viewerKey === 'string',
+      `${v.status} ${JSON.stringify(v.body).slice(0, 160)}`);
+
+    const a = await call('POST', '/v1/keys', { key: ownerKey, body: { role: 'analyst' } });
+    analystKey = a.body?.data?.apiKey;
+    check('an analyst key can be minted', a.status === 201 && typeof analystKey === 'string',
+      `${a.status}`);
+
+    // An admin holds key:manage, so it reaches the escalation guard below; an
+    // analyst is stopped one layer earlier and would prove the wrong thing.
+    const adm = await call('POST', '/v1/keys', { key: ownerKey, body: { role: 'admin' } });
+    adminKey = adm.body?.data?.apiKey;
+    check('an admin key can be minted', adm.status === 201 && typeof adminKey === 'string',
+      `${adm.status} ${JSON.stringify(adm.body).slice(0, 160)}`);
+  }
+
+  // ---- 5. RBAC, and the owner-escalation guard behind it.
+  {
+    const r = await call('POST', '/v1/keys', { key: analystKey, body: { role: 'viewer' } });
+    check('an analyst cannot mint any key',
+      r.status === 403 && /key:manage/.test(r.body.error.message),
+      `${r.status} ${JSON.stringify(r.body).slice(0, 160)}`);
+
+    // Admin may manage keys, so only the owner check stands between it and
+    // minting its own principal. That is the guard that needs proving.
+    const esc = await call('POST', '/v1/keys', { key: adminKey, body: { role: 'owner' } });
+    check('an admin cannot mint an owner', esc.status === 403, `${esc.status}`);
+    check('the refusal names the reason', /owner/i.test(esc.body.error.message),
+      JSON.stringify(esc.body).slice(0, 160));
+  }
+
+  // ---- 6. Upload: a PDF is accepted, a non-PDF is refused.
+  let documentId;
+  {
+    const ok = await call('POST', '/v1/documents', { key: ownerKey, raw: Buffer.from(text.bytes) });
+    check('a PDF upload returns 201', ok.status === 201, `${ok.status}`);
+    documentId = ok.body.data.documentId;
+    check('the document id is a content hash', /^[0-9a-f]{64}$/.test(documentId));
+
+    const junk = await call('POST', '/v1/documents', { key: ownerKey, raw: Buffer.from('not a pdf at all') });
+    check('a non-PDF upload is 415', junk.status === 415, `${junk.status}`);
+
+    const v = await call('POST', '/v1/documents', { key: viewerKey, raw: Buffer.from(text.bytes) });
+    check('a viewer cannot upload', v.status === 403, `${v.status}`);
+  }
+
+  // ---- 7. A redaction runs to completion and produces a clean artifact.
+  {
+    const r = await call('POST', '/v1/redactions', {
+      key: ownerKey, body: { documentId, terms: [secret] },
+    });
+    check('a redaction is accepted', r.status === 202, `${r.status} ${JSON.stringify(r.body)}`);
+    const jobId = r.body.data.id;
+    await queue.drain();
+
+    const j = await call('GET', `/v1/jobs/${jobId}`, { key: ownerKey });
+    check('the job reports success', j.body.data.status === 'succeeded', j.body.data.status);
+    check('the report is VERIFIED', j.body.data.report.status === 'VERIFIED', j.body.data.report.status);
+    check('the report lists fourteen checks', j.body.data.report.checks.length >= 14,
+      `${j.body.data.report.checks.length}`);
+
+    const out = await call('GET', `/v1/documents/${j.body.data.result.outputId}`, { key: ownerKey });
+    check('the output downloads', out.status === 200, `${out.status}`);
+    check('the output does not contain the removed value',
+      !Buffer.from(out.body).toString('latin1').includes(secret));
+
+    const report = await call('GET', `/v1/jobs/${jobId}/report?format=text`, { key: ownerKey });
+    check('a text report renders', report.status === 200);
+    check('the text report never echoes the value',
+      !Buffer.from(report.body).toString('utf8').includes(secret));
+  }
+
+  // ---- 8. Idempotency: the same key returns the same job, not a second one.
+  {
+    const first = await call('POST', '/v1/redactions', {
+      key: ownerKey, body: { documentId, terms: [secret] },
+      headers: { 'idempotency-key': 'once-only' },
+    });
+    await queue.drain();
+    const second = await call('POST', '/v1/redactions', {
+      key: ownerKey, body: { documentId, terms: [secret] },
+      headers: { 'idempotency-key': 'once-only' },
+    });
+    check('a repeated idempotency key is accepted', first.status === 202, `${first.status}`);
+    check('the repeat returns the original job', second.body.data.id === first.body.data.id,
+      `${second.body.data.id} vs ${first.body.data.id}`);
+  }
+
+  // ---- 9. Quota refuses before the work starts, and says so as 429.
+  //
+  // A separate deployment, because this test needs an allowance small enough to
+  // exhaust. It is also the only place the metering refusal is exercised end to
+  // end: assertQuota throws a bare Error, and if the API failed to map it the
+  // client would see 500 "internal error" for a full quota — a support ticket
+  // that names the wrong cause.
+  {
+    const quotaDir = await mkdtemp(join(tmpdir(), 'redactlocal-api-q-'));
+    const quotaStore = await new JsonStore(quotaDir).init();
+    const quotaQueue = createQueue({
+      store: quotaStore,
+      runner: (job, payload) => runRedaction(payload.bytes, payload.selection),
+    });
+    const quotaApi = createApi({
+      store: quotaStore,
+      queue: quotaQueue,
+      entitlements: entitlements({ includedRedactionsPerMonth: 1 }),
+      pricing: loadPricing(), billing, allowRegistration: true,
+    });
+    const quotaBase = `http://127.0.0.1:${(await quotaApi.listen(0, '127.0.0.1')).port}`;
+
+    try {
+      const boot = await call('POST', '/v1/orgs', { baseUrl: quotaBase, body: { name: 'Quota Co' } });
+      const quotaKey = boot.body?.data?.apiKey;
+      const up = await call('POST', '/v1/documents', {
+        baseUrl: quotaBase, key: quotaKey, raw: Buffer.from(text.bytes),
+      });
+      const quotaDoc = up.body?.data?.documentId;
+
+      const first = await call('POST', '/v1/redactions', {
+        baseUrl: quotaBase, key: quotaKey, body: { documentId: quotaDoc, terms: [secret] },
+      });
+      check('the first redaction fits the allowance', first.status === 202, `${first.status}`);
+      await quotaQueue.drain();
+
+      const second = await call('POST', '/v1/redactions', {
+        baseUrl: quotaBase, key: quotaKey, body: { documentId: quotaDoc, terms: [secret] },
+      });
+      check('a spent quota is refused with 429', second.status === 429,
+        `${second.status} ${JSON.stringify(second.body).slice(0, 200)}`);
+      check('the refusal is named a quota, not an internal error',
+        second.body?.error?.code === 'quota_exceeded',
+        JSON.stringify(second.body).slice(0, 200));
+      // The point of checking before the work: no job exists for refused work.
+      check('the refused redaction created no job',
+        Object.keys(quotaStore.state.jobs).length === 1,
+        String(Object.keys(quotaStore.state.jobs).length));
+    } finally {
+      await quotaApi.close().catch(() => {});
+      await quotaQueue.drain(5000).catch(() => {});
+      await quotaStore.flush().catch(() => {});
+      await rm(quotaDir, { recursive: true, force: true });
+    }
+  }
+
+  // ---- 10. Discovery masks what it finds.
+  {
+    const r = await call('POST', '/v1/discoveries', { key: ownerKey, body: { documentId } });
+    check('discovery runs', r.status === 200, `${r.status} ${JSON.stringify(r.body).slice(0, 200)}`);
+    const findings = r.body.data.findings;
+    check('discovery finds the email', findings.some((f) => f.type === 'email'),
+      JSON.stringify(findings.map((f) => f.type)));
+    check('discovery never returns the plaintext value',
+      !JSON.stringify(findings).includes(secret));
+    check('discovery states its own limits',
+      /not a measured probability/.test(r.body.data.note));
+  }
+
+  // ---- 11. Audit chain verifies, and records the actions without content.
+  {
+    const r = await call('GET', '/v1/audit', { key: ownerKey });
+    check('audit is readable by an owner', r.status === 200, `${r.status}`);
+    check('the audit chain verifies', r.body.data.chain.verified === true);
+    check('audit entries exist', r.body.data.entries.length > 0);
+    check('the audit never contains the redacted value',
+      !JSON.stringify(r.body).includes(secret));
+
+    const asViewer = await call('GET', '/v1/audit', { key: viewerKey });
+    check('a viewer cannot read the audit log', asViewer.status === 403, `${asViewer.status}`);
+  }
+
+  // ---- 12. Usage and pricing are reported honestly.
+  {
+    const u = await call('GET', '/v1/usage', { key: ownerKey });
+    check('usage reports a period', typeof u.body.data.period === 'string', JSON.stringify(u.body.data));
+    check('usage counts what ran', u.body.data.documents > 0, String(u.body.data.documents));
+
+    const asAnalyst = await call('GET', '/v1/usage', { key: analystKey });
+    check('an analyst cannot read billing', asAnalyst.status === 403, `${asAnalyst.status}`);
+
+    const p = await call('GET', '/v1/pricing', { key: ownerKey });
+    check('pricing is marked proposed', p.body.data.proposed === true);
+    check('pricing names the edition', p.body.data.edition === EDITIONS.ENTERPRISE);
+  }
+
+  // ---- 13. Capabilities do not overclaim OCR.
+  {
+    const r = await call('GET', '/v1/capabilities', { key: ownerKey });
+    check('capabilities are readable', r.status === 200, `${r.status}`);
+    check('OCR is not claimed as available', r.body.data.ocrProvider === false);
+    check('the verification check count is fourteen', r.body.data.verificationChecks === 14);
+  }
+
+  // ---- 14. Billing refuses everything without an adapter.
+  {
+    const r = await call('GET', '/v1/billing', { key: ownerKey });
+    check('billing reports itself disabled', r.body.data.enabled === false);
+    check('billing says plainly it cannot take payment',
+      /cannot take payment/.test(r.body.data.note));
+  }
+
+  // ---- 15. Tenancy is enforced at lookup, and keys do not cross deployments.
+  {
+    // A key minted on another deployment is not in this deployment's key table,
+    // so it stops at authentication. Asserting 404 here would prove nothing:
+    // the request never reaches the tenancy check.
+    const otherDir = await mkdtemp(join(tmpdir(), 'redactlocal-api-b-'));
+    const otherStore = await new JsonStore(otherDir).init();
+    const otherQueue = createQueue({
+      store: otherStore,
+      runner: (job, payload) => runRedaction(payload.bytes, payload.selection),
+    });
+    const otherApi = createApi({
+      store: otherStore, queue: otherQueue, entitlements: ent,
+      pricing: loadPricing(), billing, allowRegistration: true,
+    });
+    const otherBase = `http://127.0.0.1:${(await otherApi.listen(0, '127.0.0.1')).port}`;
+    try {
+      const r = await fetch(`${otherBase}/v1/orgs`, {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ name: 'Other Corp' }),
+      });
+      const foreignKey = (await r.json()).data.apiKey;
+      const boot = await fetch(`${base}/v1/keys`, {
+        headers: { authorization: `Bearer ${foreignKey}` },
+      });
+      check('a key from another deployment cannot authenticate here', boot.status === 401,
+        `${boot.status}`);
+    } finally {
+      await otherApi.close().catch(() => {});
+      await otherQueue.drain(5000).catch(() => {});
+      await rm(otherDir, { recursive: true, force: true });
+    }
+
+    // A second organisation INSIDE this deployment is the case that reaches the
+    // tenancy checks. Seeded directly because bootstrap is deliberately one-shot
+    // and this test is about isolation, not provisioning.
+    const otherOrgId = 'org_secondary_tenant';
+    const seeded = mintKey();
+    const at = new Date().toISOString();
+    await store.mutate((state) => {
+      state.orgs[otherOrgId] = { id: otherOrgId, name: 'Second Tenant', edition: ent.edition, createdAt: at };
+      state.keys[seeded.id] = {
+        id: seeded.id, orgId: otherOrgId, role: 'owner', label: 'secondary',
+        salt: seeded.salt, hash: seeded.hash, createdAt: at,
+      };
+      return true;
+    });
+
+    const anyJob = Object.values(store.state.jobs)[0];
+    const jobAttempt = await call('GET', `/v1/jobs/${anyJob.id}`, { key: seeded.plaintext });
+    check('a second tenant cannot read this job', jobAttempt.status === 404, `${jobAttempt.status}`);
+
+    const docAttempt = await call('GET', `/v1/documents/${documentId}`, { key: seeded.plaintext });
+    check('a second tenant cannot download this document', docAttempt.status === 404,
+      `${docAttempt.status}`);
+    check('the 404 does not confirm the document exists',
+      !JSON.stringify(docAttempt.body).includes(documentId),
+      JSON.stringify(docAttempt.body).slice(0, 160));
+
+    // The same key must still work for its own organisation — otherwise the
+    // checks above would pass for a key that simply does not authenticate.
+    const ownList = await call('GET', '/v1/jobs', { key: seeded.plaintext });
+    check('the second tenant authenticates for its own organisation', ownList.status === 200,
+      `${ownList.status}`);
+    check('the second tenant sees none of the first tenant\'s jobs',
+      (ownList.body?.data || []).length === 0, JSON.stringify(ownList.body?.data));
+  }
+
+  // ---- 16. Fail closed: a document that still leaks produces no output.
+  {
+    // A PDF comment carries the value verbatim and is served by anything that
+    // hands out the original bytes.
+    const leaky = serializeDoc(buildDoc([{
+      content: `% archival note ${secret}\nBT /F1 12 Tf 72 700 Td (${secret}) Tj ET`,
+    }]));
+    const up = await call('POST', '/v1/documents', { key: ownerKey, raw: Buffer.from(leaky) });
+    check('a second upload succeeds', up.status === 201, `${up.status}`);
+    const leakDocId = up.body.data.documentId;
+
+    const r = await call('POST', '/v1/redactions', {
+      key: ownerKey, body: { documentId: leakDocId, terms: [secret] },
+    });
+    await queue.drain();
+    if (r.status === 202) {
+      const j = await call('GET', `/v1/jobs/${r.body.data.id}`, { key: ownerKey });
+      const st = j.body.data.status;
+      if (st === 'succeeded') {
+        // The writer stripped the comment, so the leak path did not trigger.
+        const out = await call('GET', `/v1/documents/${j.body.data.result.outputId}`, { key: ownerKey });
+        check('a cleaned leak is free of the value',
+          !Buffer.from(out.body).toString('latin1').includes(secret));
+      } else {
+        check('a leaking redaction fails', st === 'failed', st);
+        check('the failure writes no output', j.body.data.result === null);
+        check('the failure names verification', /recoverable/.test(JSON.stringify(j.body.data.error)));
+      }
+    } else {
+      check('a leaking redaction is refused or queued', r.status === 429, `${r.status}`);
+    }
+  }
+
+  console.log(`${passed} passed, ${problems} failed  — API contract`);
+} finally {
+  await api.close().catch(() => {});
+  await queue.drain(5000).catch(() => {});
+  await store.flush().catch(() => {});
+  await rm(dir, { recursive: true, force: true });
+}
+
+process.exitCode = problems === 0 ? 0 : 1;
