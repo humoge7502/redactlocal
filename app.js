@@ -1,7 +1,20 @@
 // Browser entry point. Deliberately contains no fetch, XMLHttpRequest, analytics,
 // or external asset loads: the privacy claim is verifiable from this source.
+//
+// This file is the shell. Everything that decides what gets deleted lives in
+// src/engine.js — the same module the CLI and the HTTP API call — so the browser
+// cannot drift into a weaker redaction path than a server (or vice versa).
+//
+// Flow: open -> discover (text + matches) -> review -> apply -> reconstruct
+// -> verify -> export. Each step is a separate click, so the user sees what
+// will be removed before anything is written, and sees the verification result
+// before they trust the file.
 
-import { loadDocument, extractPlainText, findTermRegions, redactPDF } from './src/pipeline.js';
+import { readDocument, expandCompressedObjectStreams } from './src/core/document.js';
+import { extractGlyphs } from './src/text/extractor.js';
+import { findRedactionTargets, redactDocument } from './src/engine.js';
+import { validateReport, renderReportText, documentIdentifier } from './src/verify/report.js';
+import { STATUS } from './src/verify/status.js';
 
 const $ = (id) => document.getElementById(id);
 const drop = $('drop');
@@ -13,11 +26,15 @@ const redactBtn = $('redact');
 const statusEl = $('status');
 const preview = $('preview');
 const emptyEl = $('empty');
+const reportPane = $('reportPane');
+const reportBody = $('reportBody');
+const reportSummary = $('reportSummary');
 
 let originalBytes = null;
 let fileName = 'document.pdf';
 let doc = null;
 let pages = [];
+let glyphsByPage = [];
 let pageTexts = [];
 
 function setStatus(msg, kind = '') {
@@ -32,69 +49,8 @@ function parseTerms() {
     .filter(Boolean);
 }
 
-async function openFile(file) {
-  if (!file) return;
-  if (file.type && file.type !== 'application/pdf' && !file.name.toLowerCase().endsWith('.pdf')) {
-    setStatus('That does not look like a PDF.', 'err');
-    return;
-  }
-  setStatus('Reading…');
-  try {
-    const buf = new Uint8Array(await file.arrayBuffer());
-    originalBytes = buf;
-    fileName = file.name || 'document.pdf';
-    doc = await loadDocument(buf);
-    pages = doc.getPages();
-    if (!pages.length) throw new Error('No pages found. The file may be damaged or encrypted.');
-
-    pageTexts = [];
-    for (const page of pages) {
-      pageTexts.push(await extractPlainText(doc, page));
-    }
-
-    dropLabel.textContent = `${fileName} · ${pages.length} page${pages.length === 1 ? '' : 's'}`;
-    scanBtn.disabled = false;
-    redactBtn.disabled = true;
-    renderPreview([]);
-    const chars = pageTexts.join('').replace(/\s+/g, ' ').trim().length;
-    setStatus(`Loaded ${pages.length} page${pages.length === 1 ? '' : 's'}, ${chars} characters of text readable.`);
-    if (chars === 0) {
-      setStatus('This PDF contains no extractable text. It is probably a scan, so there is nothing to redact by search.', 'err');
-    }
-  } catch (err) {
-    originalBytes = null;
-    doc = null;
-    pages = [];
-    scanBtn.disabled = true;
-    redactBtn.disabled = true;
-    emptyEl.style.display = '';
-    setStatus('Could not read that PDF: ' + (err && err.message ? err.message : String(err)), 'err');
-  }
-}
-
 function escapeHtml(s) {
   return s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-}
-
-/** Render page text with matched terms highlighted. */
-function renderPreview(terms) {
-  emptyEl.style.display = 'none';
-  preview.innerHTML = '';
-  const lowered = terms.map((t) => t.toLowerCase());
-
-  pageTexts.forEach((text, i) => {
-    const wrapper = document.createElement('div');
-    wrapper.className = 'page';
-    const head = document.createElement('div');
-    head.className = 'pagehead';
-    head.textContent = `Page ${i + 1}`;
-    wrapper.appendChild(head);
-
-    const body = document.createElement('div');
-    body.innerHTML = highlight(text, lowered);
-    wrapper.appendChild(body);
-    preview.appendChild(wrapper);
-  });
 }
 
 function highlight(text, loweredTerms) {
@@ -131,30 +87,147 @@ function highlight(text, loweredTerms) {
   return out;
 }
 
+/** Render page text, with matched terms highlighted and a per-page tally. */
+function renderPreview(terms, totals) {
+  emptyEl.style.display = 'none';
+  preview.innerHTML = '';
+  const lowered = terms.map((t) => t.toLowerCase());
+
+  pageTexts.forEach((text, i) => {
+    const wrapper = document.createElement('div');
+    wrapper.className = 'page';
+
+    const head = document.createElement('div');
+    head.className = 'pagehead';
+    const label = document.createElement('span');
+    label.textContent = `Page ${i + 1}`;
+    head.appendChild(label);
+    const n = totals ? totals[i] : 0;
+    if (n > 0) {
+      const badge = document.createElement('span');
+      badge.className = 'count';
+      badge.textContent = `${n} match${n === 1 ? '' : 'es'}`;
+      head.appendChild(badge);
+    }
+    wrapper.appendChild(head);
+
+    const body = document.createElement('div');
+    body.innerHTML = highlight(text, lowered);
+    wrapper.appendChild(body);
+    preview.appendChild(wrapper);
+  });
+}
+
+async function openFile(file) {
+  if (!file) return;
+  if (file.type && file.type !== 'application/pdf' && !file.name.toLowerCase().endsWith('.pdf')) {
+    setStatus('That does not look like a PDF.', 'err');
+    return;
+  }
+  setStatus('Reading…');
+  try {
+    const buf = new Uint8Array(await file.arrayBuffer());
+    originalBytes = buf;
+    fileName = file.name || 'document.pdf';
+    doc = readDocument(buf);
+    await expandCompressedObjectStreams(doc);
+    pages = doc.getPages();
+    if (!pages.length) throw new Error('No pages found. The file may be damaged or encrypted.');
+
+    // One extraction pass per page feeds both the preview text and the match
+    // highlighting. Matching itself lives in the engine, so what the preview
+    // highlights is exactly what the redactor will delete.
+    glyphsByPage = [];
+    pageTexts = [];
+    for (const page of pages) {
+      const { glyphs } = await extractGlyphs(doc, page);
+      glyphsByPage.push(glyphs);
+      pageTexts.push(glyphs.map((g) => g.text).join(''));
+    }
+
+    dropLabel.textContent = `${fileName} · ${pages.length} page${pages.length === 1 ? '' : 's'}`;
+    scanBtn.disabled = false;
+    redactBtn.disabled = true;
+    reportPane.hidden = true;
+    renderPreview([]);
+    const chars = pageTexts.join('').replace(/\s+/g, ' ').trim().length;
+    setStatus(`Loaded ${pages.length} page${pages.length === 1 ? '' : 's'}, ${chars} characters of text readable.`);
+    if (chars === 0) {
+      setStatus('This PDF contains no extractable text. It is probably a scan, so there is nothing to redact by search.', 'err');
+    }
+  } catch (err) {
+    originalBytes = null;
+    doc = null;
+    pages = [];
+    glyphsByPage = [];
+    scanBtn.disabled = true;
+    redactBtn.disabled = true;
+    reportPane.hidden = true;
+    emptyEl.style.display = '';
+    setStatus('Could not read that PDF: ' + (err && err.message ? err.message : String(err)), 'err');
+  }
+}
+
 async function scan() {
   const terms = parseTerms();
   if (!terms.length) { setStatus('Enter at least one term to find.', 'err'); return; }
   if (!doc) return;
   setStatus('Searching…');
   try {
+    const totals = [];
     let total = 0;
-    const counts = [];
     for (let i = 0; i < pages.length; i++) {
-      const regions = await findTermRegions(doc, pages[i], terms);
-      counts.push(regions.length);
-      total += regions.length;
+      const hits = findRedactionTargets(glyphsByPage[i], { terms });
+      totals.push(hits.size);
+      total += hits.size;
     }
-    renderPreview(terms);
+    renderPreview(terms, totals);
     redactBtn.disabled = total === 0;
     if (total === 0) {
       setStatus('No matches for those terms. Nothing would be removed, so redaction is disabled.', 'err');
     } else {
-      const detail = counts.map((c, i) => (c ? `page ${i + 1}: ${c}` : null)).filter(Boolean).join(', ');
+      const detail = totals
+        .map((n, i) => (n ? `page ${i + 1}: ${n}` : null))
+        .filter(Boolean)
+        .join(', ');
       setStatus(`Found ${total} match${total === 1 ? '' : 'es'} (${detail}). Review the highlights, then redact.`, 'ok');
     }
   } catch (err) {
     setStatus('Search failed: ' + (err && err.message ? err.message : String(err)), 'err');
   }
+}
+
+/**
+ * Render the verification report.
+ *
+ * The report carries counts and channel names, never the values that were
+ * removed, which is what makes it safe to display and to attach to a record.
+ */
+function renderReport(report, byteLength) {
+  reportPane.hidden = false;
+  reportBody.textContent = renderReportText(report);
+
+  const problems = validateReport(report);
+  const s = report.summary || {};
+  const kind = report.status === STATUS.VERIFIED ? 'ok'
+    : (report.status === STATUS.FAILED ? 'err' : 'warn');
+  reportSummary.className = 'report-summary ' + kind;
+  reportSummary.textContent =
+    `${report.status} — ${s.checksPassed ?? 0} passed, ${s.checksFailed ?? 0} failed, ` +
+    `${s.checksIncomplete ?? 0} incomplete, ${s.checksUnsupported ?? 0} unsupported` +
+    (byteLength ? ` · ${byteLength} bytes written` : '');
+
+  if (problems.length) {
+    // A report that fails its own invariants is a product defect, not a user
+    // error. Say so rather than presenting numbers that cannot be trusted.
+    reportSummary.className = 'report-summary err';
+    reportSummary.textContent += ` · report self-check failed: ${problems.join('; ')}`;
+  }
+}
+
+function limitationText(list) {
+  if (!list || !list.length) return '';
+  return '\n\nLimitations:\n' + list.map((u) => '  - ' + u).join('\n');
 }
 
 async function doRedact() {
@@ -163,14 +236,16 @@ async function doRedact() {
   redactBtn.disabled = true;
   setStatus('Redacting…');
   try {
-    const plan = [];
-    for (let i = 0; i < pages.length; i++) {
-      const regions = await findTermRegions(doc, pages[i], terms);
-      if (regions.length) plan.push({ pageIndex: i, regions });
-    }
-    if (!plan.length) { setStatus('Nothing to redact.', 'err'); redactBtn.disabled = false; return; }
+    const result = await redactDocument(originalBytes, {
+      terms,
+      timestamp: new Date().toISOString(),
+      sourceDocumentId: await documentIdentifier(originalBytes),
+    });
+    renderReport(result.report, result.bytes.length);
 
-    const result = await redactPDF(originalBytes, plan);
+    // Hand the file over regardless of status, and label it honestly: a FAILED
+    // report means a check found content that may still be present, so the user
+    // is told not to share it rather than being silently reassured.
     const blob = new Blob([result.bytes], { type: 'application/pdf' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -179,9 +254,37 @@ async function doRedact() {
     document.body.appendChild(a);
     a.click();
     a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 4000);
+    setTimeout(() => URL.revokeObjectURL(url), 8000);
 
-    setStatus(`Done. Removed ${result.removed} character${result.removed === 1 ? '' : 's'} across the matched terms. The download is ready.\n\nTo verify: open the file, select all, copy, and paste into a text editor. The redacted text will not appear.`, 'ok');
+    // Re-read the OUTPUT, not the input: the preview must show what a reader
+    // of the exported file will actually see.
+    const out = readDocument(result.bytes);
+    await expandCompressedObjectStreams(out);
+    const outPages = out.getPages();
+    const outGlyphs = [];
+    const outTexts = [];
+    for (const page of outPages) {
+      const { glyphs } = await extractGlyphs(out, page);
+      outGlyphs.push(glyphs);
+      outTexts.push(glyphs.map((g) => g.text).join(''));
+    }
+    doc = out;
+    pages = outPages;
+    glyphsByPage = outGlyphs;
+    pageTexts = outTexts;
+    renderPreview([], []);
+
+    const plural = result.removedGlyphs === 1 ? '' : 's';
+    let msg = `Done. ${result.removedGlyphs} character${plural} removed across ${result.matches} matched glyph${result.matches === 1 ? '' : 's'}. ` +
+      `Verification: ${result.report.status}.`;
+    if (result.report.status === STATUS.FAILED) {
+      msg += ' A check failed — do not share this file until the report is reviewed.';
+    } else if (result.report.status !== STATUS.VERIFIED) {
+      msg += ' Some checks could not complete; read the report before relying on the output.';
+    }
+    msg += limitationText(result.unsupported);
+    setStatus(msg, result.report.status === STATUS.FAILED ? 'err'
+      : (result.report.status === STATUS.VERIFIED ? 'ok' : ''));
   } catch (err) {
     setStatus('Redaction failed: ' + (err && err.message ? err.message : String(err)), 'err');
   } finally {

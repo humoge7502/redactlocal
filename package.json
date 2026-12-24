@@ -8,5 +8,8 @@
     "test": "node test/engine.test.mjs && node test/verify-negative.mjs && node test/full-pipeline.mjs && node test/image-redaction.mjs && node test/inline-image.mjs && node test/security.test.mjs",
     "test:legacy": "node test/engine.test.mjs",
     "test:security": "node test/verify-negative.mjs && node test/full-pipeline.mjs && node test/image-redaction.mjs && node test/inline-image.mjs && node test/security.test.mjs"
+  },
+  "devDependencies": {
+    "pdfjs-dist": "^6.5.438"
   }
 }

@@ -260,10 +260,17 @@ export async function verifyBytes(bytes, opts = {}) {
 
   // ---- 13. Independent parser validation (optional, honestly reported)
   if (opts.pdfjs) {
-    const external = await tryPdfjs(bytes);
-    if (external.ok) record('independent-parser', STATUS.VERIFIED, `Independent parser accepted the file (${external.label})`);
-    else if (external.unavailable) record('independent-parser', STATUS.INCOMPLETE, `Independent parser unavailable: ${external.reason}`);
-    else record('independent-parser', STATUS.FAILED, `Independent parser rejected the output: ${external.reason}`);
+    const external = await tryPdfjs(bytes, secrets);
+    if (external.ok) {
+      const scope = external.textChecked
+        ? `${external.pages} page(s) re-read and re-extracted; no redacted value found`
+        : `${external.pages} page(s) accepted (no values supplied to re-search)`;
+      record('independent-parser', STATUS.VERIFIED, `Independent parser accepted the file (${external.label}): ${scope}`);
+    } else if (external.unavailable) {
+      record('independent-parser', STATUS.INCOMPLETE, `Independent parser unavailable: ${external.reason}`);
+    } else {
+      record('independent-parser', STATUS.FAILED, `Independent parser rejected the output: ${external.reason}`);
+    }
   } else {
     record('independent-parser', STATUS.INCOMPLETE, 'Independent parser cross-check was not enabled for this run');
   }
@@ -562,32 +569,76 @@ async function finish(bytes, opts, checks, warnings, unsupported, extra) {
 // Optional independent parser
 
 /**
- * Open the output with pdfjs-dist when it is installed. Absence of the module
- * is reported as "unavailable" (INCOMPLETE), never as a pass — the verification
- * claim must match what actually ran.
+ * Open the output with an independent parser and re-extract its text.
+ *
+ * This check has to earn its place. "The file opens" is nearly free — a parser
+ * that tolerates damage will open almost anything, including a file whose text
+ * is still present. So when the caller supplies the values that were meant to be
+ * gone, the independent parser is also used to re-extract text and confirm those
+ * values are absent. That is a genuinely different code path from our own
+ * extractor: different tokenizer, different font handling, different decode
+ * order. Agreement between the two is evidence; agreement with ourselves is not.
+ *
+ * Absence of the module is reported as "unavailable" (INCOMPLETE), never as a
+ * pass — the verification claim must match what actually ran.
+ *
+ * Teardown goes through the loading task. In pdfjs-dist 6.x the document proxy
+ * has no `destroy()`; calling one here threw a TypeError that was caught by the
+ * same block that handles real parse rejections, which reported a successful
+ * independent parse as FAILED.
  */
-async function tryPdfjs(bytes) {
+async function tryPdfjs(bytes, secrets) {
   let pdfjs;
   try {
     pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs');
   } catch {
     return { ok: false, unavailable: true, reason: 'pdfjs-dist is not installed' };
   }
+  const label = `pdfjs-dist${pdfjs.version ? ' ' + pdfjs.version : ''}`;
+  let task = null;
   try {
-    const task = pdfjs.getDocument({
+    task = pdfjs.getDocument({
       data: new Uint8Array(bytes),
       isEvalSupported: false,
       disableFontFace: true,
       useSystemFonts: false,
+      verbosity: 0,
     });
     const doc = await task.promise;
-    const label = `pdfjs-dist${pdfjs.version ? ' ' + pdfjs.version : ''}`;
     const pages = doc.numPages;
-    if (pages < 0) return { ok: false, reason: 'reported a negative page count' };
-    await doc.destroy();
-    return { ok: true, label };
+    if (typeof pages !== 'number' || pages < 0) {
+      return { ok: false, reason: 'reported a negative page count' };
+    }
+
+    // Walk the real page tree and re-extract text with the independent parser.
+    const wanted = Array.isArray(secrets) ? secrets : [];
+    let extracted = '';
+    if (wanted.length > 0) {
+      const parts = [];
+      for (let i = 1; i <= pages; i++) {
+        const page = await doc.getPage(i);
+        const content = await page.getTextContent();
+        for (const item of content.items || []) {
+          if (item && typeof item.str === 'string') parts.push(item.str);
+        }
+      }
+      extracted = parts.join('');
+    }
+    const leaks = wanted.filter((s) => containsSecret(extracted, variantsOf(s)));
+    if (leaks.length > 0) {
+      return {
+        ok: false,
+        reason: `${leaks.length} redacted value(s) are still extractable by the independent parser`,
+      };
+    }
+    return { ok: true, label, pages, textChecked: wanted.length > 0 };
   } catch (err) {
     return { ok: false, reason: (err && err.message) || String(err) };
+  } finally {
+    // The loading task owns the worker and the document lifetime.
+    if (task && typeof task.destroy === 'function') {
+      try { await task.destroy(); } catch { /* teardown must not mask the verdict */ }
+    }
   }
 }
 

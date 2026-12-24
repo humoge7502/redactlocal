@@ -1,1 +1,23 @@
+# Dependencies are restored from package-lock.json, never committed.
+node_modules/
+
+# Generated test artefacts and local scratch output.
 test/sample.pdf
+*.redacted.pdf
+/out/
+/tmp/
+.tmp/
+
+# Editor and OS noise.
+.DS_Store
+Thumbs.db
+*.swp
+.idea/
+.vscode/
+
+# Never commit real credentials or local env files.
+.env
+.env.*
+!.env.example
+*.pem
+*.key

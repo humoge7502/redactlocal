@@ -343,7 +343,14 @@ export async function redactDocument(bytes, opts = {}) {
     unsupported,
     imageRedactions: imageRecords,
     ocrPerformed: opts.ocrPerformed === true,
-    pdfjs: opts.pdfjs === true,
+    // The independent-parser cross-check runs unless a caller explicitly turns
+    // it off. It was previously gated on opt-in and no caller ever opted in, so
+    // the check reported INCOMPLETE on every document while a working parser sat
+    // installed — a check that only fires when someone remembers to enable it is
+    // not a check. Callers that cannot load the parser (the browser build, a
+    // restricted runtime) pass pdfjs: false and the report says so plainly
+    // rather than implying the cross-check ran.
+    pdfjs: opts.pdfjs !== false,
     timestamp: opts.timestamp || null,
     sourceDocumentId: opts.sourceDocumentId || null,
   });
