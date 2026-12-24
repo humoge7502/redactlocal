@@ -23,3 +23,12 @@ Thumbs.db
 !.env.example
 *.pem
 *.key
+
+# Python bytecode and packaging artefacts.
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+*.egg-info/
+dist/
+build/
