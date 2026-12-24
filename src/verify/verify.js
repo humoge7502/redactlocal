@@ -37,6 +37,55 @@ import { buildReport, documentIdentifier } from './report.js';
 export { STATUS };
 export { worseStatus, aggregateStatus } from './status.js';
 
+/**
+ * The canonical set of verification checks this build can record.
+ *
+ * This list exists because the count was previously typed by hand in five
+ * places — the capabilities endpoint, the OpenAPI document and three test
+ * files — and those places drifted apart. A number describing what the
+ * verifier does must be derived from the verifier, not restated beside it.
+ *
+ * These are the fourteen checks the governing specification names. They are
+ * the ones whose absence from a report is a defect. Listing a check here does
+ * not mean it runs on every document: `image-region` and `ocr-layer` apply
+ * only when the source carried images, and `independent-parser` only when the
+ * optional external parser is enabled. The advertised figure is therefore
+ * "checks this build implements", never "checks this run executed" — a
+ * report's own `checks` array answers that.
+ *
+ * `reconstruction-completeness` is deliberately NOT in this list. It is a
+ * supplementary integrity guard (a run that found targets must remove them)
+ * and the verifier's own comment states it is "not one of the fourteen
+ * checks". It is exported separately so tests can still assert on it without
+ * inflating the advertised count.
+ */
+export const VERIFICATION_CHECKS = Object.freeze([
+  'text-extraction',
+  'raw-byte-scan',
+  'decoded-stream-scan',
+  'metadata-inspection',
+  'annotation-inspection',
+  'form-inspection',
+  'attachment-inspection',
+  'image-region',
+  'ocr-layer',
+  'object-reachability',
+  'incremental-history',
+  'output-integrity',
+  'independent-parser',
+  'file-open',
+]);
+
+/**
+ * Checks the verifier may additionally emit that are outside the governing
+ * fourteen. They can only strengthen a report (this one fails a run whose
+ * targets were found but not removed); they are never advertised in the check
+ * count.
+ */
+export const SUPPLEMENTARY_CHECKS = Object.freeze([
+  'reconstruction-completeness',
+]);
+
 // Markers that appear in decodable payloads. If a stream we failed to decode
 // contains one, we may not claim "no secret here" — we must report INCOMPLETE.
 const PROBE_STRINGS = ['BT', 'Tj', 'TJ', 'stream', 'Font', 'XML'];

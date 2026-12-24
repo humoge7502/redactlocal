@@ -34,6 +34,7 @@ import {
 } from './errors.mjs';
 import { FEATURES, isEntitled, publicPricing } from '../config/editions.mjs';
 import { documentIdentifier, renderReportText } from '../src/verify/report.js';
+import { VERIFICATION_CHECKS } from '../src/verify/verify.js';
 import { ENGINE_VERSION, POLICY_VERSION } from '../src/version.js';
 import { LIMITS } from '../src/limits.js';
 
@@ -1435,7 +1436,9 @@ export function createApi({
         // OCR is entitled as a capability but no provider ships with this
         // build, so check 9 stays INCOMPLETE on image-bearing documents.
         ocrProvider: false,
-        verificationChecks: 14,
+        // Derived from the verifier's own export so this figure cannot drift
+        // from the checks the engine actually implements.
+        verificationChecks: VERIFICATION_CHECKS.length,
         engineVersion: version.engine,
         policyVersion: version.policy,
       }),
