@@ -1,0 +1,1431 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "RedactLocal Enterprise API",
+    "version": "0.2.0",
+    "summary": "PDF redaction that deletes content rather than covering it.",
+    "description": "The Enterprise HTTP API for RedactLocal.\n\nEvery response is wrapped: a success is `{success:true,data,meta?}` and a failure is `{success:false,error:{code,message},requestId}`. The envelope exists so a client writes one unwrapper and one error branch.\n\nA redaction is two steps: bytes to `POST /v1/documents`, then a JSON selection referencing the returned content hash. Base64 inside JSON would inflate a document by a third and drag it through a JSON parser; multipart would need a parser dependency running next to confidential bytes.\n\nA job that fails verification produces **no output object at all**. There is no code path that returns a `succeeded` job whose report is `FAILED`. A report that did not run a check says so — `INCOMPLETE` is never reported as `VERIFIED`.\n\nA cross-tenant read returns 404 rather than 403, so the API never confirms that an identifier exists in someone else's workspace.",
+    "license": {
+      "name": "MIT",
+      "identifier": "MIT"
+    },
+    "x-verification-checks": 14,
+    "x-ocr-provider": false
+  },
+  "servers": [
+    {
+      "url": "http://127.0.0.1:8080",
+      "description": "Default self-hosted deployment"
+    }
+  ],
+  "security": [
+    {
+      "apiKey": []
+    }
+  ],
+  "tags": [
+    {
+      "name": "health",
+      "description": "Unauthenticated liveness."
+    },
+    {
+      "name": "bootstrap",
+      "description": "One-shot organisation provisioning."
+    },
+    {
+      "name": "keys",
+      "description": "API key lifecycle. Key ids are public; secrets are returned once."
+    },
+    {
+      "name": "documents",
+      "description": "Content-addressed PDF storage."
+    },
+    {
+      "name": "redactions",
+      "description": "Redaction jobs."
+    },
+    {
+      "name": "discovery",
+      "description": "Rule-based PII discovery."
+    },
+    {
+      "name": "reviews",
+      "description": "Discover, review, apply — with a human in the middle."
+    },
+    {
+      "name": "batches",
+      "description": "All-or-nothing batch redaction."
+    },
+    {
+      "name": "audit",
+      "description": "Hash-chained audit log."
+    },
+    {
+      "name": "billing",
+      "description": "Usage, pricing and the billing seam."
+    }
+  ],
+  "paths": {
+    "/healthz": {
+      "get": {
+        "tags": [
+          "health"
+        ],
+        "summary": "Liveness and engine identity",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "The process is up.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "status",
+                    "engineVersion",
+                    "policyVersion"
+                  ],
+                  "properties": {
+                    "status": {
+                      "type": "string",
+                      "const": "ok"
+                    },
+                    "engineVersion": {
+                      "type": "string"
+                    },
+                    "policyVersion": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "operationId": "getHealth"
+      }
+    },
+    "/v1/orgs": {
+      "post": {
+        "tags": [
+          "bootstrap"
+        ],
+        "summary": "Create the deployment's only organisation",
+        "description": "One-shot when self-service registration is enabled: a second call is a 409. When registration is disabled the route answers 501 and the operator provisions out of band. Returns the owner key's plaintext exactly once.",
+        "security": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "name"
+                ],
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "maxLength": 200
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "$ref": "#/components/responses/Envelope"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "422": {
+            "$ref": "#/components/responses/Error"
+          },
+          "501": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "operationId": "createOrganisation"
+      }
+    },
+    "/v1/keys": {
+      "get": {
+        "tags": [
+          "keys"
+        ],
+        "summary": "List the organisation's keys",
+        "description": "Never returns a secret. Requires `key:manage`.",
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/Envelope"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "operationId": "listKeys"
+      },
+      "post": {
+        "tags": [
+          "keys"
+        ],
+        "summary": "Mint a key",
+        "description": "Requires `key:manage`. Only an owner may mint an owner; an admin attempting it is a 403, so an admin cannot escalate by proxy.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "role": {
+                    "$ref": "#/components/schemas/Role"
+                  },
+                  "label": {
+                    "type": "string",
+                    "maxLength": 200
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "$ref": "#/components/responses/Envelope"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "operationId": "createKey"
+      }
+    },
+    "/v1/keys/{keyId}": {
+      "delete": {
+        "tags": [
+          "keys"
+        ],
+        "summary": "Revoke a key",
+        "description": "Revocation is a timestamp, not a deletion: the audit trail keeps naming the actor. A key cannot revoke itself.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/KeyId"
+          }
+        ],
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/Envelope"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "operationId": "revokeKey"
+      }
+    },
+    "/v1/documents": {
+      "post": {
+        "tags": [
+          "documents"
+        ],
+        "summary": "Upload a PDF",
+        "description": "The body is the raw PDF bytes, not base64 and not multipart. Returns the SHA-256 of the bytes as `documentId`; the same bytes uploaded twice by the same tenant record once.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/pdf": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "$ref": "#/components/responses/Envelope"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "413": {
+            "$ref": "#/components/responses/Error"
+          },
+          "415": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "operationId": "uploadDocument"
+      }
+    },
+    "/v1/documents/{documentId}": {
+      "get": {
+        "tags": [
+          "documents"
+        ],
+        "summary": "Download a document's bytes",
+        "description": "Serves either an original upload or a redacted output, chosen by content hash. Only the owning tenant may read it.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/DocumentId"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The PDF bytes.",
+            "content": {
+              "application/pdf": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "operationId": "downloadDocument"
+      }
+    },
+    "/v1/redactions": {
+      "post": {
+        "tags": [
+          "redactions"
+        ],
+        "summary": "Enqueue a redaction",
+        "description": "Returns 202 with a job. Quota is checked before the job exists, so a refusal is a 429 and no job is created. An `Idempotency-Key` replays the original job rather than starting a second one.",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 200
+            },
+            "description": "Optional. A repeat of the same key by the same organisation returns the original job."
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "allOf": [
+                  {
+                    "$ref": "#/components/schemas/DocumentRef"
+                  },
+                  {
+                    "$ref": "#/components/schemas/Selection"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "$ref": "#/components/responses/Envelope"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "operationId": "createRedaction"
+      }
+    },
+    "/v1/jobs": {
+      "get": {
+        "tags": [
+          "redactions"
+        ],
+        "summary": "List jobs, newest first",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Limit"
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "schema": {
+              "$ref": "#/components/schemas/JobStatus"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/Envelope"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "operationId": "listJobs"
+      }
+    },
+    "/v1/jobs/{jobId}": {
+      "get": {
+        "tags": [
+          "redactions"
+        ],
+        "summary": "Fetch a job",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/JobId"
+          }
+        ],
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/Envelope"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "operationId": "getJob"
+      }
+    },
+    "/v1/jobs/{jobId}/report": {
+      "get": {
+        "tags": [
+          "redactions"
+        ],
+        "summary": "Fetch a job's verification report",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/JobId"
+          },
+          {
+            "name": "format",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "json",
+                "text"
+              ]
+            },
+            "description": "`text` renders the same report as plain text. Neither form contains a redacted value."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The report, as JSON envelope or as text/plain.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              },
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "operationId": "getJobReport"
+      }
+    },
+    "/v1/discoveries": {
+      "post": {
+        "tags": [
+          "discovery"
+        ],
+        "summary": "Run rule-based PII discovery",
+        "description": "Returns findings as offsets, detector type, rule confidence and a masked preview — never the literal value. Confidence is a rule judgement, not a measured rate; no precision or recall figure exists for these detectors.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "allOf": [
+                  {
+                    "$ref": "#/components/schemas/DocumentRef"
+                  },
+                  {
+                    "$ref": "#/components/schemas/TypeFilter"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/Envelope"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "operationId": "runDiscovery"
+      }
+    },
+    "/v1/reviews": {
+      "post": {
+        "tags": [
+          "reviews"
+        ],
+        "summary": "Create a review from a discovery run",
+        "description": "A review is a durable record of what a human decided. It stores offsets, detector type, rule confidence and a masked preview — never a literal value. Applying a review re-runs discovery over the same content-addressed bytes and refuses if any accepted candidate no longer resolves.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "allOf": [
+                  {
+                    "$ref": "#/components/schemas/DocumentRef"
+                  },
+                  {
+                    "$ref": "#/components/schemas/TypeFilter"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "$ref": "#/components/responses/Envelope"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "422": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "operationId": "createReview"
+      },
+      "get": {
+        "tags": [
+          "reviews"
+        ],
+        "summary": "List reviews as a work queue",
+        "description": "Ordered oldest-first, unlike the job list: work that has waited longest is the work that most needs doing. `mine=1` is the shortcut a reviewer uses; `assignedTo` lets a lead read one reviewer's load; `unassigned=1` is the pool nobody owns.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Limit"
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "schema": {
+              "$ref": "#/components/schemas/ReviewStatus"
+            }
+          },
+          {
+            "name": "mine",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "1"
+              ]
+            },
+            "description": "Only reviews assigned to the calling key."
+          },
+          {
+            "name": "assignedTo",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Only reviews assigned to this key id."
+          },
+          {
+            "name": "unassigned",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "1"
+              ]
+            },
+            "description": "Only reviews nobody owns yet."
+          }
+        ],
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/Envelope"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "operationId": "listReviews"
+      }
+    },
+    "/v1/reviews/{reviewId}": {
+      "get": {
+        "tags": [
+          "reviews"
+        ],
+        "summary": "Fetch a review",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ReviewId"
+          }
+        ],
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/Envelope"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "operationId": "getReview"
+      }
+    },
+    "/v1/reviews/{reviewId}/decisions": {
+      "post": {
+        "tags": [
+          "reviews"
+        ],
+        "summary": "Record decisions",
+        "description": "Each decision names a candidate and one of accepted, rejected or pending. Attribution is stored on the candidate; reverting to pending clears it rather than leaving a claim nobody stands behind. An applied review is closed to decisions.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ReviewId"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "decisions"
+                ],
+                "properties": {
+                  "decisions": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                      "type": "object",
+                      "required": [
+                        "candidateId",
+                        "decision"
+                      ],
+                      "properties": {
+                        "candidateId": {
+                          "type": "string"
+                        },
+                        "decision": {
+                          "$ref": "#/components/schemas/Decision"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/Envelope"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "operationId": "recordDecisions"
+      }
+    },
+    "/v1/reviews/{reviewId}/decisions/bulk": {
+      "post": {
+        "tags": [
+          "reviews"
+        ],
+        "summary": "Decide many candidates with one selector",
+        "description": "A bulk call must state what it selects — `types`, `confidence` or `candidateIds`. There is no implicit \"everything\": an empty selector is a 400, never a page of approvals. It defaults to pending-only so it cannot silently overwrite work another reviewer signed off; `onlyPending:false` is an explicit override. A selector matching nothing is refused rather than reported as success.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ReviewId"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "decision"
+                ],
+                "properties": {
+                  "decision": {
+                    "$ref": "#/components/schemas/Decision"
+                  },
+                  "types": {
+                    "type": "array",
+                    "items": {
+                      "$ref": "#/components/schemas/DetectorType"
+                    }
+                  },
+                  "confidence": {
+                    "type": "string",
+                    "enum": [
+                      "high",
+                      "medium"
+                    ]
+                  },
+                  "candidateIds": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "onlyPending": {
+                    "type": "boolean",
+                    "default": true
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/Envelope"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "operationId": "bulkDecide"
+      }
+    },
+    "/v1/reviews/{reviewId}/assign": {
+      "post": {
+        "tags": [
+          "reviews"
+        ],
+        "summary": "Assign or unassign a review",
+        "description": "Assignment is by API key id because a key is the only identity in this system that can authenticate. `null` returns the review to the unassigned pool and clears the trail. A revoked key and a key from another tenant are both refused.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ReviewId"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "assignedTo"
+                ],
+                "properties": {
+                  "assignedTo": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/Envelope"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "operationId": "assignReview"
+      }
+    },
+    "/v1/reviews/{reviewId}/comments": {
+      "post": {
+        "tags": [
+          "reviews"
+        ],
+        "summary": "Comment on a review",
+        "description": "Prose is operator-authored free text, stored and returned verbatim.\n\nIt is deliberately **not** scanned for the document's values: a scanner would have to hold the literals to compare against, and could only ever catch values it already knows. A reviewer who pastes a secret into a comment has written it into the review record. The audit stores the comment id, its candidate and a character count, never the prose.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ReviewId"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "body"
+                ],
+                "properties": {
+                  "body": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 4000
+                  },
+                  "candidateId": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "$ref": "#/components/responses/Envelope"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "operationId": "addComment"
+      },
+      "get": {
+        "tags": [
+          "reviews"
+        ],
+        "summary": "List a review's comments",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ReviewId"
+          }
+        ],
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/Envelope"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "operationId": "listComments"
+      }
+    },
+    "/v1/reviews/{reviewId}/comments/{commentId}": {
+      "delete": {
+        "tags": [
+          "reviews"
+        ],
+        "summary": "Delete your own comment",
+        "description": "Deletion is restricted to the author: an owner deleting someone else's note would rewrite the record of what that reviewer said. A comment that is not yours is reported exactly like one that does not exist, so the API never confirms it.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ReviewId"
+          },
+          {
+            "$ref": "#/components/parameters/CommentId"
+          }
+        ],
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/Envelope"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "operationId": "deleteComment"
+      }
+    },
+    "/v1/reviews/{reviewId}/apply": {
+      "post": {
+        "tags": [
+          "reviews"
+        ],
+        "summary": "Apply accepted candidates as a redaction job",
+        "description": "Re-runs discovery over the same bytes, resolves each accepted offset to a literal in memory only, and enqueues a redaction. Refuses with 409 if any candidate no longer matches: guessing at a nearby string would delete text no human approved. An applied review is immutable.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ReviewId"
+          }
+        ],
+        "responses": {
+          "202": {
+            "$ref": "#/components/responses/Envelope"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "operationId": "applyReview"
+      }
+    },
+    "/v1/batches": {
+      "post": {
+        "tags": [
+          "batches"
+        ],
+        "summary": "Enqueue an all-or-nothing batch",
+        "description": "Every document id is resolved for the caller's tenant and the whole batch's quota is checked **before** a single job is enqueued, so a refused batch leaves no job and no batch record behind. Size is capped by the edition's `batchMaxFiles`.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "allOf": [
+                  {
+                    "type": "object",
+                    "required": [
+                      "documentIds"
+                    ],
+                    "properties": {
+                      "documentIds": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {
+                          "$ref": "#/components/schemas/DocumentId"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "$ref": "#/components/schemas/Selection"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "$ref": "#/components/responses/Envelope"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "operationId": "createBatch"
+      }
+    },
+    "/v1/batches/{batchId}": {
+      "get": {
+        "tags": [
+          "batches"
+        ],
+        "summary": "Fetch a batch",
+        "description": "Status is derived from the child jobs rather than stored a second time, so it cannot drift from them.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/BatchId"
+          }
+        ],
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/Envelope"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "operationId": "getBatch"
+      }
+    },
+    "/v1/audit": {
+      "get": {
+        "tags": [
+          "audit"
+        ],
+        "summary": "Read the audit log",
+        "description": "Append-only and hash-chained. The response reports whether the chain verifies over the whole log, not only the page returned. Entries carry counts, ids and hashes — never document content.",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 500,
+              "default": 50
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/Envelope"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "operationId": "listAudit"
+      }
+    },
+    "/v1/usage": {
+      "get": {
+        "tags": [
+          "billing"
+        ],
+        "summary": "Read this period's usage",
+        "description": "`unlimited` exists because `Infinity` does not survive JSON serialisation; reporting it as `null` would be ambiguous.",
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/Envelope"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "operationId": "getUsage"
+      }
+    },
+    "/v1/pricing": {
+      "get": {
+        "tags": [
+          "billing"
+        ],
+        "summary": "Read the configured list prices",
+        "description": "Prices are integer minor units and marked `proposed: true` until the product is actually sold.",
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/Envelope"
+          }
+        },
+        "operationId": "getPricing"
+      }
+    },
+    "/v1/billing": {
+      "get": {
+        "tags": [
+          "billing"
+        ],
+        "summary": "Describe the billing backend",
+        "description": "No adapter ships with this build, so the response says plainly that it cannot take payment.",
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/Envelope"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "operationId": "getBilling"
+      }
+    },
+    "/v1/capabilities": {
+      "get": {
+        "tags": [
+          "billing"
+        ],
+        "summary": "Read this edition's entitlements",
+        "description": "`ocrProvider` is `false` because none ships: the OCR-layer and image-region checks report `INCOMPLETE` on this build.",
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/Envelope"
+          }
+        },
+        "operationId": "getCapabilities"
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "apiKey": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "An API key, presented as `Authorization: Bearer rlk_<id>_<secret>`. The plaintext exists in the response that minted it and nowhere stored; the server keeps a scrypt digest."
+      }
+    },
+    "parameters": {
+      "DocumentId": {
+        "name": "documentId",
+        "in": "path",
+        "required": true,
+        "schema": {
+          "$ref": "#/components/schemas/DocumentId"
+        }
+      },
+      "JobId": {
+        "name": "jobId",
+        "in": "path",
+        "required": true,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "ReviewId": {
+        "name": "reviewId",
+        "in": "path",
+        "required": true,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "CommentId": {
+        "name": "commentId",
+        "in": "path",
+        "required": true,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "BatchId": {
+        "name": "batchId",
+        "in": "path",
+        "required": true,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "KeyId": {
+        "name": "keyId",
+        "in": "path",
+        "required": true,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "Limit": {
+        "name": "limit",
+        "in": "query",
+        "schema": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 200,
+          "default": 50
+        }
+      }
+    },
+    "responses": {
+      "Envelope": {
+        "description": "A success envelope.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Envelope"
+            }
+          }
+        }
+      },
+      "Error": {
+        "description": "A failure envelope.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrorEnvelope"
+            }
+          }
+        }
+      }
+    },
+    "schemas": {
+      "Envelope": {
+        "type": "object",
+        "required": [
+          "success",
+          "data"
+        ],
+        "properties": {
+          "success": {
+            "type": "boolean",
+            "const": true
+          },
+          "data": {},
+          "meta": {
+            "type": "object",
+            "additionalProperties": true
+          }
+        }
+      },
+      "ErrorEnvelope": {
+        "type": "object",
+        "required": [
+          "success",
+          "error",
+          "requestId"
+        ],
+        "properties": {
+          "success": {
+            "type": "boolean",
+            "const": false
+          },
+          "error": {
+            "type": "object",
+            "required": [
+              "code",
+              "message"
+            ],
+            "properties": {
+              "code": {
+                "$ref": "#/components/schemas/ErrorCode"
+              },
+              "message": {
+                "type": "string",
+                "description": "Fixed server-composed text. Never document content."
+              },
+              "details": {
+                "type": "object",
+                "additionalProperties": true
+              }
+            }
+          },
+          "requestId": {
+            "type": "string"
+          }
+        }
+      },
+      "ErrorCode": {
+        "type": "string",
+        "enum": [
+          "bad_request",
+          "unauthorized",
+          "forbidden",
+          "not_found",
+          "conflict",
+          "payload_too_large",
+          "unsupported_media_type",
+          "feature_not_entitled",
+          "unprocessable",
+          "encrypted_document",
+          "unsupported_structure",
+          "quota_exceeded",
+          "rate_limited",
+          "internal",
+          "not_implemented"
+        ]
+      },
+      "Role": {
+        "type": "string",
+        "enum": [
+          "owner",
+          "admin",
+          "analyst",
+          "viewer"
+        ]
+      },
+      "DocumentId": {
+        "type": "string",
+        "pattern": "^[0-9a-f]{64}$",
+        "description": "The SHA-256 of the document's bytes."
+      },
+      "DocumentRef": {
+        "type": "object",
+        "required": [
+          "documentId"
+        ],
+        "properties": {
+          "documentId": {
+            "$ref": "#/components/schemas/DocumentId"
+          }
+        }
+      },
+      "TypeFilter": {
+        "type": "object",
+        "properties": {
+          "types": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DetectorType"
+            }
+          }
+        }
+      },
+      "DetectorType": {
+        "type": "string",
+        "enum": [
+          "credit_card",
+          "iban",
+          "email",
+          "ssn",
+          "ipv4",
+          "phone",
+          "date_of_birth"
+        ]
+      },
+      "Selection": {
+        "type": "object",
+        "description": "At least one of terms, patterns or rects is required.",
+        "properties": {
+          "terms": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "patterns": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Regular expression sources, compiled at the boundary so a malformed pattern is a 400 rather than a job failure."
+          },
+          "rects": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Rect"
+            }
+          },
+          "caseSensitive": {
+            "type": "boolean",
+            "default": true
+          },
+          "pdfjs": {
+            "type": "boolean",
+            "default": true
+          }
+        }
+      },
+      "Rect": {
+        "type": "object",
+        "required": [
+          "x",
+          "y",
+          "w",
+          "h"
+        ],
+        "properties": {
+          "page": {
+            "type": "integer",
+            "minimum": 1,
+            "default": 1
+          },
+          "x": {
+            "type": "number"
+          },
+          "y": {
+            "type": "number"
+          },
+          "w": {
+            "type": "number",
+            "exclusiveMinimum": 0
+          },
+          "h": {
+            "type": "number",
+            "exclusiveMinimum": 0
+          }
+        }
+      },
+      "JobStatus": {
+        "type": "string",
+        "enum": [
+          "queued",
+          "running",
+          "succeeded",
+          "failed",
+          "refused"
+        ]
+      },
+      "ReviewStatus": {
+        "type": "string",
+        "enum": [
+          "open",
+          "applied"
+        ]
+      },
+      "Decision": {
+        "type": "string",
+        "enum": [
+          "accepted",
+          "rejected",
+          "pending"
+        ]
+      },
+      "VerificationStatus": {
+        "type": "string",
+        "enum": [
+          "VERIFIED",
+          "INCOMPLETE",
+          "UNSUPPORTED",
+          "FAILED"
+        ],
+        "description": "Aggregated monotonically as FAILED > UNSUPPORTED > INCOMPLETE > VERIFIED. A report is never weaker than its own checks."
+      }
+    }
+  }
+}
