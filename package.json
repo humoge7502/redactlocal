@@ -5,6 +5,8 @@
   "type": "module",
   "description": "Client-side PDF redaction that deletes text instead of covering it.",
   "scripts": {
-    "test": "node test/engine.test.mjs"
+    "test": "node test/engine.test.mjs && node test/verify-negative.mjs && node test/full-pipeline.mjs && node test/image-redaction.mjs",
+    "test:legacy": "node test/engine.test.mjs",
+    "test:security": "node test/verify-negative.mjs && node test/full-pipeline.mjs && node test/image-redaction.mjs"
   }
 }
