@@ -12,12 +12,14 @@
     "redactlocal": "bin/redactlocal.mjs"
   },
   "scripts": {
-    "test": "node test/engine.test.mjs && node test/verify-negative.mjs && node test/full-pipeline.mjs && node test/image-redaction.mjs && node test/inline-image.mjs && node test/security.test.mjs && node test/cli.test.mjs && node test/fuzz.test.mjs && node test/api.test.mjs && node test/openapi.test.mjs && node sdk/javascript/test.mjs",
+    "test": "node test/engine.test.mjs && node test/verify-negative.mjs && node test/full-pipeline.mjs && node test/image-redaction.mjs && node test/inline-image.mjs && node test/security.test.mjs && node test/cli.test.mjs && node test/fuzz.test.mjs && node test/api.test.mjs && node test/openapi.test.mjs && node sdk/javascript/test.mjs && python sdk/python/test_client.py",
     "test:legacy": "node test/engine.test.mjs",
     "test:fuzz": "node test/fuzz.test.mjs",
     "test:openapi": "node test/openapi.test.mjs",
     "test:security": "node test/verify-negative.mjs && node test/full-pipeline.mjs && node test/image-redaction.mjs && node test/inline-image.mjs && node test/security.test.mjs && node test/fuzz.test.mjs",
-    "test:sdk": "node sdk/javascript/test.mjs"
+    "test:sdk": "node sdk/javascript/test.mjs && python sdk/python/test_client.py",
+    "test:sdk:js": "node sdk/javascript/test.mjs",
+    "test:sdk:python": "python sdk/python/test_client.py"
   },
   "devDependencies": {
     "pdfjs-dist": "^6.5.438"
