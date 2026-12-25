@@ -427,6 +427,10 @@ def main() -> int:
         check("usage counts documents", isinstance(usage.get("documents"), int),
               str(usage.get("documents")))
 
+        metrics = owner.metrics()
+        check("metrics reports counts", isinstance(metrics.get("documents"), int) and isinstance((metrics.get("jobs") or {}).get("total"), int), json.dumps(metrics)[:120])
+        check("metrics carries no document content", "Acme Corporation" not in json.dumps(metrics))
+
         audit = owner.audit(limit=5)
         check("audit returns entries", isinstance(audit.get("entries"), list))
         check("the audit chain is reported verified",

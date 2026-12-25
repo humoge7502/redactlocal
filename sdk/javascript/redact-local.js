@@ -436,6 +436,10 @@ export class RedactLocalClient {
 
   // ---- account -----------------------------------------------------------
 
+  async metrics() {
+    return this._data('GET', '/v1/metrics');
+  }
+
   async audit({ limit, offset } = {}) {
     return this._data('GET', '/v1/audit', { query: { limit, offset } });
   }

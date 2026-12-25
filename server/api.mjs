@@ -1427,6 +1427,37 @@ export function createApi({
   });
 
   // ---- audit / usage / pricing / billing ----------------------------------
+  route('GET', /^\/v1\/metrics$/, async (ctx) => {
+    const caller = requireCaller(ctx.req);
+    requirePermission(caller, PERMISSION.AUDIT_READ);
+    requireFeature(FEATURES.AUDIT_LOG);
+    const orgId = caller.org.id;
+    const jobs = Object.values(store.state.jobs).filter((j) => j.orgId === orgId);
+    const reviews = Object.values(store.state.reviews).filter((r) => r.orgId === orgId);
+    const documents = Object.values(store.state.documents).filter((d) => d.orgId === orgId);
+    const batches = Object.values(store.state.batches).filter((b) => b.orgId === orgId);
+    const keys = Object.values(store.state.keys).filter((k) => k.orgId === orgId);
+    const byStatus = (list) => list.reduce((acc, item) => {
+      acc[item.status] = (acc[item.status] || 0) + 1;
+      return acc;
+    }, {});
+    const period = periodFor(now());
+    const usage = usageFor(store.state, orgId, period);
+    const chain = audit.verify();
+    return {
+      body: successEnvelope({
+        // Counts only: nothing here describes a document's content.
+        documents: documents.length,
+        jobs: { total: jobs.length, byStatus: byStatus(jobs) },
+        reviews: { total: reviews.length, byStatus: byStatus(reviews) },
+        batches: { total: batches.length },
+        keys: { total: keys.length, revoked: keys.filter((k) => k.revokedAt).length },
+        audit: { entries: chain.entries, chainVerified: chain.ok },
+        usage: { period, documents: usage.documents, bytes: usage.bytes },
+      }),
+    };
+  });
+
   route('GET', /^\/v1\/audit$/, async (ctx) => {
     const caller = requireCaller(ctx.req);
     requirePermission(caller, PERMISSION.AUDIT_READ);

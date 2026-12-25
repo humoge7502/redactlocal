@@ -1145,6 +1145,27 @@
         },
         "operationId": "getCapabilities"
       }
+    },
+    "/v1/metrics": {
+      "get": {
+        "tags": [
+          "audit"
+        ],
+        "summary": "Read per-tenant operational counts",
+        "description": "Counts only: documents, jobs and reviews by status, batches, keys, audit chain state, and current-period usage. Nothing returned describes document content. Requires audit:read.",
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/Envelope"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "operationId": "getMetrics"
+      }
     }
   },
   "components": {

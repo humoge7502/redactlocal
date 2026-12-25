@@ -152,9 +152,9 @@ landed in the API instead, and the OCR adapter does not exist at all.
       the document, removes the content-addressed blob only when no other
       record shares the hash, audited as `document.deleted`; covered by the
       document-deletion block of `test/api.test.mjs` and both SDK suites.
-- [ ] Metrics endpoint.
+- [x] Metrics endpoint — `GET /v1/metrics` in `server/api.mjs` (requires `audit:read` + `AUDIT_LOG`): per-tenant counts only — documents, jobs and reviews by status, batches, keys, audit chain state, current-period usage. Never returns document content; covered by the metrics block of `test/api.test.mjs` and both SDK suites.
 - [ ] Per-job timeouts, per-IP rate limits, shared rate-limit counter.
-- [x] OpenAPI 3.1 specification — `openapi/spec.json`, 26 paths / 30 operations
+- [x] OpenAPI 3.1 specification — `openapi/spec.json`, 27 paths / 31 operations
       matching the live router, full request/response schemas and the 15-code
       error vocabulary. `test/openapi.test.mjs` compares the document with
       `createApi().routes` in both directions and pins the `ErrorCode`, `Role`,
@@ -172,7 +172,7 @@ landed in the API instead, and the OCR adapter does not exist at all.
       typed, so an encrypted document or a refused filter exits `2` rather than
       being reported as a crash.
 - [x] JS SDK — `sdk/javascript/redact-local.js`, zero-dependency ESM on `fetch`,
-      covering all 30 operations; typed `RedactLocalError` carrying the
+      covering all 31 operations; typed `RedactLocalError` carrying the
       server's code, status and request id. `sdk/javascript/test.mjs` drives it
       against a real server on an ephemeral loopback port (92 assertions).
 - [x] Python SDK — `sdk/python/redact_local/client.py`, zero-dependency on

@@ -395,6 +395,10 @@ try {
     check('usage reports a period', typeof usage.period === 'string', String(usage.period));
     check('usage counts documents', typeof usage.documents === 'number', String(usage.documents));
 
+    const metrics = await owner.metrics();
+    check('metrics reports counts', metrics && typeof metrics.documents === 'number' && typeof metrics.jobs.total === 'number', JSON.stringify(metrics).slice(0, 120));
+    check('metrics carries no document content', !JSON.stringify(metrics).includes('Acme Corporation'));
+
     const audit = await owner.audit({ limit: 5 });
     check('audit returns entries', Array.isArray(audit.entries), typeof audit.entries);
     check('the audit chain is reported verified', audit.chain && audit.chain.verified === true,

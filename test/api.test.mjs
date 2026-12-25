@@ -1126,6 +1126,28 @@ try {
     check('a foreign tenant cannot delete a document', foreign.status === 404, `${foreign.status}`);
   }
 
+  // ---- 22. Metrics ---------------------------------------------------------
+  {
+    const m = await call('GET', '/v1/metrics', { key: ownerKey });
+    check('metrics returns 200', m.status === 200, `${m.status}`);
+    const d = m.body.data;
+    check('metrics reports documents', typeof d.documents === 'number' && d.documents >= 0, String(d.documents));
+    check('metrics reports jobs by status',
+      d.jobs && typeof d.jobs.total === 'number' && d.jobs.byStatus && typeof d.jobs.byStatus === 'object',
+      JSON.stringify(d.jobs));
+    check('metrics reports reviews by status', d.reviews && typeof d.reviews.total === 'number');
+    check('metrics reports keys', d.keys && typeof d.keys.total === 'number');
+    check('metrics reports the audit chain state', d.audit && typeof d.audit.chainVerified === 'boolean');
+    check('metrics reports usage', d.usage && typeof d.usage.period === 'string');
+    check('metrics never carries document content',
+      !JSON.stringify(m.body).includes('Acme Corporation') && !JSON.stringify(m.body).includes('jane.doe@example.com'));
+
+    const asViewer = await call('GET', '/v1/metrics', { key: viewerKey });
+    check('a viewer cannot read metrics', asViewer.status === 403, `${asViewer.status}`);
+    const anon = await call('GET', '/v1/metrics');
+    check('metrics refuses an anonymous caller', anon.status === 401, `${anon.status}`);
+  }
+
   // ---- 22. Retention enforcement -----------------------------------------
   {
     const caps = await call('GET', '/v1/capabilities', { key: ownerKey });

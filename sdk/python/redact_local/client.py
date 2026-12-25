@@ -525,6 +525,9 @@ class RedactLocalClient:
 
     # ---- account -----------------------------------------------------------
 
+    def metrics(self) -> Dict[str, Any]:
+        return self._data("GET", "/v1/metrics")
+
     def audit(
         self, *, limit: Optional[int] = None, offset: Optional[int] = None
     ) -> Dict[str, Any]:
