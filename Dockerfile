@@ -34,6 +34,18 @@ WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --no-audit --no-fund
 
+# Python is a test-time requirement, not a runtime one, and it is installed
+# here deliberately rather than dropped from the suite.
+#
+# `npm test` ends with `python sdk/python/test_client.py`. The CI job "full
+# suite inside the image" runs exactly `npm test` against this image, so a
+# base without Python makes that step die with exit code 127 — which is what
+# it did on every push until this line existed. Dropping the Python SDK suite
+# from `npm test` would have made the red go away while quietly removing
+# coverage, so the image gained the interpreter instead. Alpine's `python3`
+# package also installs the `python` symlink the test chain invokes.
+RUN apk add --no-cache python3
+
 COPY . .
 
 # The API writes job and organisation state to REDACTLOCAL_DATA. Own it so the
