@@ -26,7 +26,7 @@ import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 
 import { runRedaction, runDiscovery, extractDocumentText, literalsForFindings } from './runner.mjs';
-import { authenticate, hasPermission, mintKey, PERMISSION, ROLE } from './auth.mjs';
+import { authenticate, authenticateSession, hasPermission, isSessionToken, mintKey, mintSession, PERMISSION, ROLE } from './auth.mjs';
 import { createAuditLog } from './audit.mjs';
 import { assertQuota, periodFor, recordUsage, usageFor } from './metering.mjs';
 import {
@@ -52,6 +52,13 @@ const RATE_MAX_REQUESTS = 600;
  * would have been.
  */
 const RATE_MAX_REQUESTS_PER_ADDRESS = 1800;
+/**
+ * Longest session this deployment will mint, whatever the caller asks for.
+ * A caller-supplied TTL is a request, not an instruction: allowing an unbounded
+ * one would let a browser tab hold a credential indefinitely, which is the
+ * property sessions exist to avoid.
+ */
+const SESSION_MAX_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
 function readBody(req, limit) {
   return new Promise((resolve, reject) => {
@@ -314,7 +321,12 @@ export function createApi({
   function requireCaller(req) {
     const presented = bearer(req);
     if (!presented) throw new ApiError('unauthorized', 'A bearer API key is required');
-    const caller = authenticate(store.state, presented);
+    // A session token and an API key arrive in the same header. The prefix is
+    // the discriminator, so a caller never has to say which kind it holds —
+    // and an unknown prefix is simply an invalid key, not a separate error.
+    const caller = isSessionToken(presented)
+      ? authenticateSession(store.state, presented, { at: now() })
+      : authenticate(store.state, presented);
     if (!caller) throw new ApiError('unauthorized', 'The API key is not valid');
     return caller;
   }
@@ -603,6 +615,118 @@ export function createApi({
       return { revoked: true };
     });
     if (!result) throw notFound('No such key');
+    return { body: successEnvelope(result) };
+  });
+
+  // ---- sessions -----------------------------------------------------------
+  //
+  // A browser cannot safely hold an API key: it would live in `localStorage`
+  // where any injected script reads it, and it would be a long-lived credential
+  // that survives the tab. A session is the credential a browser should carry —
+  // short-lived, revocable, and never the key itself.
+  //
+  // Deliberately not a cookie. A cookie needs SameSite/CSRF handling and is
+  // attached automatically by any cross-origin form post; a bearer token is
+  // sent only when the caller's own code attaches it.
+  //
+  // The session's role is captured at mint time and may never exceed the
+  // minting caller's role. Without that ceiling an analyst could mint an owner
+  // session and escalate — the same hole the key route already guards.
+
+  route('POST', /^\/v1\/sessions$/, async (ctx) => {
+    const caller = requireCaller(ctx.req);
+    requireFeature(FEATURES.API);
+    const body = await readJSON(ctx.req);
+
+    const role = body.role === undefined ? caller.keyRecord.role : body.role;
+    if (!Object.values(ROLE).includes(role)) {
+      throw badRequest(`role must be one of ${Object.values(ROLE).join(', ')}`);
+    }
+    // Rank order in ROLE is most-privileged first, so a lower index is more
+    // authority. Asking for a role above your own is a 403 rather than a silent
+    // downgrade, so a client bug is visible instead of producing a session that
+    // quietly lacks the rights it was asked for.
+    const rank = (value) => Object.values(ROLE).indexOf(value);
+    if (rank(role) < rank(caller.keyRecord.role)) {
+      throw forbidden(`A ${caller.keyRecord.role} session cannot hold the ${role} role`);
+    }
+
+    const ttlMs = Number.isFinite(body.ttlMs) && body.ttlMs > 0
+      ? Math.min(body.ttlMs, SESSION_MAX_TTL_MS)
+      : undefined;
+
+    const at = now();
+    const minted = mintSession({ now: () => at, ttlMs });
+    await store.mutate((state) => {
+      state.sessions[minted.id] = {
+        id: minted.id,
+        orgId: caller.org.id,
+        // The key that minted this session, so an operator can answer "which
+        // credential opened this door" from the record alone, and so sessions
+        // minted by a compromised key can be found as a group.
+        keyId: caller.keyRecord.id,
+        role,
+        hash: minted.hash,
+        createdAt: at,
+        expiresAt: minted.expiresAt,
+        revokedAt: null,
+      };
+      audit.append({
+        at, actorId: caller.keyRecord.id, orgId: caller.org.id, action: 'session.created',
+        target: minted.id, outcome: 'success', meta: { role, expiresAt: minted.expiresAt },
+      });
+      return true;
+    });
+
+    // The plaintext exists in memory for exactly this response.
+    return {
+      status: 201,
+      body: successEnvelope({ id: minted.id, role, expiresAt: minted.expiresAt, token: minted.plaintext }),
+    };
+  });
+
+  route('GET', /^\/v1\/sessions$/, async (ctx) => {
+    const caller = requireCaller(ctx.req);
+    requirePermission(caller, PERMISSION.KEY_MANAGE);
+    const at = now();
+    const sessions = Object.values(store.state.sessions)
+      .filter((s) => s.orgId === caller.org.id)
+      .sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1))
+      .map((s) => ({
+        id: s.id,
+        keyId: s.keyId,
+        role: s.role,
+        createdAt: s.createdAt,
+        expiresAt: s.expiresAt,
+        revokedAt: s.revokedAt ?? null,
+        // Derived, so the listing cannot call a session live after it expired.
+        expired: Boolean(s.expiresAt && s.expiresAt <= at),
+      }));
+    return { body: successEnvelope(sessions) };
+  });
+
+  route('DELETE', /^\/v1\/sessions\/([^/]+)$/, async (ctx) => {
+    const caller = requireCaller(ctx.req);
+    // A caller may always end its own session; ending anyone else's needs
+    // key:manage. Without the first half, signing out would require a key,
+    // which defeats the reason a browser carries a session at all.
+    const id = ctx.params[0];
+    const isSelf = Boolean(caller.sessionRecord && caller.sessionRecord.id === id);
+    if (!isSelf) requirePermission(caller, PERMISSION.KEY_MANAGE);
+
+    const at = now();
+    const result = await store.mutate((state) => {
+      const target = state.sessions[id];
+      if (!target || target.orgId !== caller.org.id) return null;
+      if (target.revokedAt) return { revoked: false, already: true };
+      target.revokedAt = at;
+      audit.append({
+        at, actorId: caller.keyRecord.id, orgId: caller.org.id, action: 'session.revoked',
+        target: id, outcome: 'success', meta: { self: isSelf },
+      });
+      return { revoked: true, already: false };
+    });
+    if (!result) throw notFound('No such session');
     return { body: successEnvelope(result) };
   });
 

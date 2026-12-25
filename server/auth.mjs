@@ -141,3 +141,110 @@ export function authenticate(state, presented) {
 export function keyFingerprint(plaintext) {
   return createHash('sha256').update(String(plaintext)).digest('hex').slice(0, 16);
 }
+
+// ---- sessions --------------------------------------------------------------
+//
+// A session is a short-lived credential for a browser that has no safe place to
+// keep an API key. It is `rls_<id>_<secret>` — same shape as a key, different
+// prefix, so one Authorization header form serves both and a presented
+// credential can never be mistaken for the other kind.
+//
+// Two deliberate differences from API keys:
+//
+//   1. The secret is hashed with SHA-256, not scrypt. An API key secret is 32
+//      random bytes minted by this server, so a key hash only needs to be
+//      one-way; scrypt is there because an operator may paste a key into a
+//      config file and reuse it for years. A session lives for hours, so the
+//      dominant risk is not offline cracking — and paying 60ms of CPU on every
+//      authenticated request would put a session on the wrong side of the
+//      latency budget it exists to serve.
+//   2. Sessions expire. `expiresAt` is stored explicitly rather than derived
+//      from `lastSeenAt`, so a long-lived idle tab cannot keep a session alive
+//      indefinitely by polling.
+//
+// There is still no in-process cache: revocation has to take effect on the
+// very next request, and a cache is exactly what stops that from happening.
+
+const SESSION_PREFIX = 'rls';
+const SESSION_SECRET_BYTES = 32;
+const DEFAULT_SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+
+function sessionDigest(secret) {
+  return createHash('sha256').update(secret, 'utf8').digest('base64');
+}
+
+/**
+ * Fresh session material. The plaintext is returned once and never stored.
+ *
+ * Returns `{ id, plaintext, hash, expiresAt }`. The caller decides the org and
+ * role; this function only owns the credential.
+ */
+export function mintSession({ now = () => new Date().toISOString(), ttlMs = DEFAULT_SESSION_TTL_MS } = {}) {
+  const id = randomBytes(ID_BYTES).toString('hex');
+  const secret = randomBytes(SESSION_SECRET_BYTES).toString('hex');
+  const issuedMs = Date.parse(now());
+  const expiresMs = issuedMs + (Number.isFinite(ttlMs) && ttlMs > 0 ? ttlMs : DEFAULT_SESSION_TTL_MS);
+  return {
+    id,
+    plaintext: `${SESSION_PREFIX}_${id}_${secret}`,
+    hash: sessionDigest(secret),
+    expiresAt: new Date(expiresMs).toISOString(),
+  };
+}
+
+/** Split a presented session token into its public id and secret. */
+export function parseSession(presented) {
+  if (typeof presented !== 'string') return null;
+  if (!presented.startsWith(`${SESSION_PREFIX}_`)) return null;
+  const rest = presented.slice(SESSION_PREFIX.length + 1);
+  const sep = rest.indexOf('_');
+  if (sep <= 0 || sep === rest.length - 1) return null;
+  return { id: rest.slice(0, sep), secret: rest.slice(sep + 1) };
+}
+
+/** True when a presented credential looks like a session rather than a key. */
+export function isSessionToken(presented) {
+  return typeof presented === 'string' && presented.startsWith(`${SESSION_PREFIX}_`);
+}
+
+/**
+ * Resolve a presented session token to { sessionRecord, org } or null.
+ *
+ * One SHA-256 over the presented secret runs whether or not the id exists, and
+ * the comparison is timing-safe, for the same reason as `authenticate`: an
+ * unknown-session fast path would make "this session id is live" measurable.
+ */
+export function authenticateSession(state, presented, { at = new Date().toISOString() } = {}) {
+  const parsed = parseSession(presented);
+  const record = parsed ? state.sessions[parsed.id] : undefined;
+
+  if (!record) {
+    sessionDigest(parsed ? parsed.secret : 'x');
+    return null;
+  }
+
+  const expected = Buffer.from(record.hash, 'base64');
+  const actual = Buffer.from(sessionDigest(parsed.secret), 'base64');
+  if (expected.length !== actual.length || !timingSafeEqual(expected, actual)) return null;
+  if (record.revokedAt) return null;
+  if (record.expiresAt && record.expiresAt <= at) return null;
+
+  // A session is only as live as the key that minted it.
+  //
+  // Without this check, revoking a compromised key would leave every browser
+  // session it ever opened working for its full lifetime — up to the
+  // deployment ceiling. "Revoke the credential" has to mean the derived
+  // credentials die with it, or the revocation is a story rather than a
+  // control. A missing key record fails closed for the same reason: a session
+  // whose origin cannot be found cannot be judged, so it is refused.
+  const mintingKey = state.keys[record.keyId];
+  if (!mintingKey || mintingKey.revokedAt) return null;
+
+  const org = state.orgs[record.orgId];
+  if (!org) return null;
+  // The session's authority is its own role, captured at mint time and capped
+  // at the minting caller's role. A session may be minted with less authority
+  // than the key holds, but never more.
+  return { sessionRecord: record, org, keyRecord: { id: record.keyId, role: record.role, orgId: record.orgId } };
+}
+

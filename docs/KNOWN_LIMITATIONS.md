@@ -78,17 +78,28 @@ rather than implying the check ran.
 17. **No encryption at rest.** Object bytes and `store.json` are plaintext on the
     operator's disk. Encrypting the volume is the operator's responsibility, and
     this build does not claim to do it.
-18. **No retention enforcement.** `retentionDays` is an entitlement field that no
-    code reads. Nothing sweeps old objects, and there is no document-deletion
-    endpoint — `DELETE` exists for API keys only.
+18. **Retention is enforced, but only by a single process.** `retentionDays` is
+    read: `api.purgeExpired()` removes documents and finished jobs older than
+    the window, never deletes the audit log, never touches a document with an
+    active job or an open review, and removes a blob only when no remaining
+    record references it. `server/index.mjs` sweeps at startup and hourly. Two
+    limitations remain: the sweep runs in-process, so a deployment with several
+    API processes needs each of them to sweep (they converge on the same state,
+    so this is wasteful rather than incorrect); and the window is an entitlement
+    field rather than a per-document policy, so a longer window cannot be set
+    for one document. Document deletion is `DELETE /v1/documents/:id`.
 19. **No billing integration ships.** `createBilling` without an adapter returns
     `enabled: false` and a null adapter whose money methods throw
     `not_implemented`; `GET /v1/billing` states plainly that the deployment cannot
     take payment. `REDACTLOCAL_BILLING_LIVE=true` without an adapter refuses to
     start.
-20. **No SSO.** SAML/OIDC are design notes only. API keys (scrypt digests over a
-    prefixed public id) and RBAC over `owner`/`admin`/`analyst`/`viewer` are
-    implemented.
+20. **No SSO.** SAML/OIDC are design notes only. Two credential kinds ship:
+    API keys (scrypt digests over a prefixed public id) and short-lived
+    sessions (`rls_` tokens, stored as a SHA-256 digest, capped at the minting
+    key's role and dead when that key is revoked). RBAC over
+    `owner`/`admin`/`analyst`/`viewer` applies to both. A session is a browser
+    credential, not a federated identity: there is no external IdP, no group
+    mapping and no per-user directory.
 21. **No key rotation operation.** A key can be revoked (`DELETE /v1/keys/:id`)
     but not rotated in place; rotation is revoke-and-mint.
 22. **Rate limiting is in memory, fixed window** — 600 requests/minute per key

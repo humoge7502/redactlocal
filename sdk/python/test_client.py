@@ -487,6 +487,44 @@ def main() -> int:
         billing = owner.billing()
         check("billing describes itself", isinstance(billing, dict))
 
+        # ---- 14. Sessions -----------------------------------------------
+        # A session is the credential a browser carries instead of an API
+        # key, so the properties worth proving are the ones that make it
+        # safer: it works as a bearer credential, it is never echoed back by
+        # the API, and revoking it takes effect on the next request.
+        minted = owner.create_session(ttl_ms=60_000)
+        check("a session is minted",
+              isinstance(minted.get("token"), str) and minted["token"].startswith("rls_"),
+              str(minted.get("token", ""))[:8])
+        check("the session carries the caller role", minted.get("role") == "owner",
+              str(minted.get("role")))
+        check("the session states an expiry", isinstance(minted.get("expiresAt"), str))
+
+        # The token is a bearer credential in its own right: a fresh client
+        # with no API key at all must be able to work with it.
+        browser = RedactLocalClient(base_url, api_key=minted["token"])
+        browser_caps = browser.capabilities()
+        check("a session authenticates a client",
+              isinstance(browser_caps.get("edition"), str),
+              json.dumps(browser_caps)[:120])
+
+        sessions = owner.list_sessions()
+        check("sessions can be listed", isinstance(sessions, list), type(sessions).__name__)
+        check("the listing never contains a session secret",
+              minted["token"] not in json.dumps(sessions))
+
+        ended = owner.revoke_session(minted["id"])
+        check("a session can be revoked", ended.get("revoked") is True, json.dumps(ended))
+
+        revoked_error = None
+        try:
+            browser.capabilities()
+        except RedactLocalError as err:
+            revoked_error = err
+        check("a revoked session is refused",
+              revoked_error is not None and revoked_error.code == "unauthorized",
+              revoked_error.code if revoked_error else "")
+
         print(f"{passed} passed, {problems} failed  — Python SDK")
         return 0 if problems == 0 else 1
     finally:

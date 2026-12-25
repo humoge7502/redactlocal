@@ -161,7 +161,22 @@ landed in the API instead, and the OCR adapter does not exist at all.
       `onlyPending` defaulting to true, refusing a selector that matches
       nothing. Covered by the "reviewer comments and bulk decisions" block of
       `test/api.test.mjs` and both SDK suites.
-- [ ] Session authentication. API keys only.
+- [x] Session authentication — `POST /v1/sessions` in `server/api.mjs` mints a
+      short-lived `rls_<id>_<secret>` token that is accepted wherever an API key
+      is; `server/auth.mjs` stores only a SHA-256 digest, runs a timing-safe
+      comparison whether or not the id exists, and resolves expiry from the
+      stored `expiresAt` rather than a timer. `GET /v1/sessions` lists the
+      organisation's sessions (never a secret; `expired` derived at read time)
+      and `DELETE /v1/sessions/:id` ends one — a caller may always end its own,
+      anyone else's needs `key:manage`. The requested role may never exceed the
+      minting caller's own role, and a requested TTL is clamped to the
+      deployment ceiling. A session is only as live as the key that minted it:
+      revoking that key kills every session it opened, and a session whose
+      minting key cannot be found fails closed. Deliberately a bearer token
+      rather than a cookie, so no cross-origin form can carry it. Covered by
+      the sessions and session-expiry blocks of `test/api.test.mjs` (the latter
+      drives a mutable clock, so expiry is proven without sleeping) and both
+      SDK suites.
 - [x] Retention enforcement — `api.purgeExpired()` in `server/api.mjs` removes
       documents and finished jobs older than `entitlements.retentionDays`
       (0 disables it for the Community edition). It never deletes the audit
@@ -209,7 +224,7 @@ landed in the API instead, and the OCR adapter does not exist at all.
 - [ ] Shared rate-limit counter — required before running more than one API
       process behind a load balancer, since each process currently keeps its
       own windows.
-- [x] OpenAPI 3.1 specification — `openapi/spec.json`, 27 paths / 31 operations
+- [x] OpenAPI 3.1 specification — `openapi/spec.json`, 32 paths / 37 operations
       matching the live router, full request/response schemas and the 15-code
       error vocabulary. `test/openapi.test.mjs` compares the document with
       `createApi().routes` in both directions and pins the `ErrorCode`, `Role`,
@@ -227,7 +242,7 @@ landed in the API instead, and the OCR adapter does not exist at all.
       typed, so an encrypted document or a refused filter exits `2` rather than
       being reported as a crash.
 - [x] JS SDK — `sdk/javascript/redact-local.js`, zero-dependency ESM on `fetch`,
-      covering all 31 operations; typed `RedactLocalError` carrying the
+      covering all 37 operations; typed `RedactLocalError` carrying the
       server's code, status and request id. `sdk/javascript/test.mjs` drives it
       against a real server on an ephemeral loopback port (92 assertions).
 - [x] Python SDK — `sdk/python/redact_local/client.py`, zero-dependency on

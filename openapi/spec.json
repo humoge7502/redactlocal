@@ -37,6 +37,10 @@
       "description": "API key lifecycle. Key ids are public; secrets are returned once."
     },
     {
+      "name": "sessions",
+      "description": "Short-lived browser credentials. Session secrets are returned once and stored only as a digest."
+    },
+    {
       "name": "documents",
       "description": "Content-addressed PDF storage."
     },
@@ -232,6 +236,98 @@
           }
         },
         "operationId": "revokeKey"
+      }
+    },
+    "/v1/sessions": {
+      "get": {
+        "tags": [
+          "sessions"
+        ],
+        "summary": "List the organisation's sessions",
+        "description": "Never returns a session secret. Requires `key:manage`. The `expired` field is derived at read time rather than stored, so the listing cannot describe a session as live after its expiry has passed.",
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/Envelope"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "operationId": "listSessions"
+      },
+      "post": {
+        "tags": [
+          "sessions"
+        ],
+        "summary": "Mint a short-lived session token",
+        "description": "A session is the credential a browser should carry: short-lived, revocable, and never the API key itself. The token is `rls_<id>_<secret>` and is sent in the same `Authorization: Bearer` header as a key. The secret is returned once and only a SHA-256 digest is stored. The requested `role` may never exceed the minting caller's own role — asking for more is a 403, not a silent downgrade. The session's role is captured at mint time; revoking the minting key later does not retroactively change it, which is why minting is capped by role. `ttlMs` is a request, not an instruction: it is clamped to the deployment's ceiling. Audit action: `session.created`.",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "role": {
+                    "$ref": "#/components/schemas/Role"
+                  },
+                  "ttlMs": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Requested lifetime in milliseconds; clamped to the deployment's maximum."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "$ref": "#/components/responses/Envelope"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "operationId": "createSession"
+      }
+    },
+    "/v1/sessions/{sessionId}": {
+      "delete": {
+        "tags": [
+          "sessions"
+        ],
+        "summary": "End a session",
+        "description": "Revocation is a timestamp, not a deletion, so the audit trail keeps naming the actor. A caller may always end its own session — otherwise signing out would require an API key, which defeats the reason a browser carries a session. Ending anyone else's session requires `key:manage`. Revoking an already-revoked session is a success with `revoked: false`, not an error. Audit action: `session.revoked`.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/SessionId"
+          }
+        ],
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/Envelope"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "operationId": "revokeSession"
       }
     },
     "/v1/documents": {
@@ -1314,6 +1410,14 @@
       },
       "BatchId": {
         "name": "batchId",
+        "in": "path",
+        "required": true,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "SessionId": {
+        "name": "sessionId",
         "in": "path",
         "required": true,
         "schema": {

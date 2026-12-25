@@ -1155,7 +1155,7 @@ try {
     check('metrics refuses an anonymous caller', anon.status === 401, `${anon.status}`);
   }
 
-  // ---- 22. Retention enforcement -----------------------------------------
+  // ---- 23. Retention enforcement -----------------------------------------
   {
     const caps = await call('GET', '/v1/capabilities', { key: ownerKey });
     check('capabilities reports retentionDays', caps.body?.data?.retentionDays === ent.retentionDays,
@@ -1191,7 +1191,206 @@ try {
       JSON.stringify(again));
   }
 
-  // ---- 23. Per-address rate limiting --------------------------------------
+  // ---- 24. Sessions: a browser credential that is not an API key ----------
+  //
+  // A session has to be usable everywhere a key is, has to be able to do
+  // nothing a key of the same role could not, and has to stop working the
+  // moment it is revoked or expires. Those are the three properties that make
+  // it safer than putting a key in a browser, and each is asserted below.
+  {
+    const minted = await call('POST', '/v1/sessions', { key: ownerKey, body: {} });
+    const token = minted.body?.data?.token;
+    check('an owner key mints a session', minted.status === 201 && typeof token === 'string',
+      `${minted.status} ${JSON.stringify(minted.body).slice(0, 160)}`);
+    check('the session token has its own prefix', String(token).startsWith('rls_'),
+      String(token).slice(0, 8));
+    check('the session carries the caller role by default', minted.body?.data?.role === 'owner',
+      `${minted.body?.data?.role}`);
+    check('the session states an expiry', typeof minted.body?.data?.expiresAt === 'string',
+      JSON.stringify(minted.body?.data).slice(0, 160));
+
+    // The store must hold a digest, never the token itself. This is the one
+    // assertion that proves a stolen store.json cannot be replayed.
+    const stored = JSON.stringify(store.state);
+    check('the store never holds the session token', !stored.includes(token));
+
+    // Usable as a bearer credential on a normal business route.
+    const whoami = await call('GET', '/v1/capabilities', { key: token });
+    check('a session authenticates like a key', whoami.status === 200, `${whoami.status}`);
+
+    const listed = await call('GET', '/v1/sessions', { key: token });
+    check('a session may list sessions', listed.status === 200, `${listed.status}`);
+    check('the listing contains the caller session',
+      listed.body?.data?.some((s) => s.id === minted.body.data.id));
+    check('the session listing never contains a secret',
+      !JSON.stringify(listed.body).includes(token));
+
+    // RBAC still applies: a viewer session cannot manage keys.
+    const viewerSession = await call('POST', '/v1/sessions', { key: viewerKey, body: {} });
+    const viewerToken = viewerSession.body?.data?.token;
+    check('a viewer key mints a viewer session',
+      viewerSession.status === 201 && viewerSession.body?.data?.role === 'viewer',
+      `${viewerSession.status} ${JSON.stringify(viewerSession.body?.data).slice(0, 160)}`);
+    const viewerWrite = await call('POST', '/v1/keys', { key: viewerToken, body: { role: 'viewer' } });
+    check('a viewer session cannot manage keys',
+      viewerWrite.status === 403 && /key:manage/.test(viewerWrite.body.error.message),
+      `${viewerWrite.status} ${JSON.stringify(viewerWrite.body).slice(0, 160)}`);
+
+    // The escalation ceiling. An analyst holds document:write but not
+    // key:manage, so the only thing between it and an owner session is the
+    // rank check — which is exactly what needs proving.
+    const escalate = await call('POST', '/v1/sessions', { key: analystKey, body: { role: 'owner' } });
+    check('an analyst cannot mint an owner session', escalate.status === 403, `${escalate.status}`);
+    check('the escalation refusal names the roles',
+      /analyst/.test(escalate.body.error.message) && /owner/.test(escalate.body.error.message),
+      JSON.stringify(escalate.body).slice(0, 160));
+
+    // A downgrade is allowed: privilege is capped, not fixed.
+    const downgraded = await call('POST', '/v1/sessions', { key: ownerKey, body: { role: 'viewer' } });
+    check('an owner may mint a lower-privileged session',
+      downgraded.status === 201 && downgraded.body?.data?.role === 'viewer',
+      `${downgraded.status} ${JSON.stringify(downgraded.body?.data).slice(0, 160)}`);
+
+    // An unknown role is a 400 naming the vocabulary, not a silent default.
+    const badRole = await call('POST', '/v1/sessions', { key: ownerKey, body: { role: 'superuser' } });
+    check('an unknown session role is refused', badRole.status === 400, `${badRole.status}`);
+
+    // A malformed token is a 401, and it is not confused with a key.
+    const forged = await call('GET', '/v1/capabilities', { key: 'rls_deadbeef_notarealsecret' });
+    check('a forged session token is refused', forged.status === 401, `${forged.status}`);
+
+    // Revocation takes effect on the very next request. No cache, by design.
+    const revoked = await call('DELETE', `/v1/sessions/${minted.body.data.id}`, { key: token });
+    check('a session may revoke itself', revoked.status === 200, `${revoked.status}`);
+    const afterRevoke = await call('GET', '/v1/capabilities', { key: token });
+    check('a revoked session stops working immediately', afterRevoke.status === 401,
+      `${afterRevoke.status}`);
+
+    // Revoking it again is honest rather than an error.
+    const twice = await call('DELETE', `/v1/sessions/${minted.body.data.id}`, { key: ownerKey });
+    check('revoking a revoked session reports it as already done',
+      twice.status === 200 && twice.body?.data?.revoked === false, `${twice.status}`);
+
+    // A viewer session cannot revoke someone else's session.
+    const foreign = await call('DELETE', `/v1/sessions/${downgraded.body.data.id}`, { key: viewerToken });
+    check('a viewer session cannot revoke another session', foreign.status === 403, `${foreign.status}`);
+
+    // A session id from nowhere is a 404.
+    const ghost = await call('DELETE', '/v1/sessions/deadbeefdeadbeefdead', { key: ownerKey });
+    check('an unknown session id is a 404', ghost.status === 404, `${ghost.status}`);
+
+    // Audit records both events without ever recording the secret.
+    const audit = await call('GET', '/v1/audit?limit=500', { key: ownerKey });
+    const actions = audit.body?.data?.entries?.map((e) => e.action) ?? [];
+    check('the audit records the session creation', actions.includes('session.created'),
+      JSON.stringify([...new Set(actions)]));
+    check('the audit records the session revocation', actions.includes('session.revoked'));
+    check('the audit never records a session secret',
+      !JSON.stringify(audit.body).includes(token));
+
+    // A session is only as live as the key that minted it. Without this, a
+    // revoked key would leave every browser session it ever opened working
+    // for the session's full lifetime — so "revoke the credential" would be a
+    // story rather than a control. A dedicated key is used so the revocation
+    // below cannot disturb the keys later blocks rely on.
+    const cascadeKey = (await call('POST', '/v1/keys', {
+      key: ownerKey, body: { role: 'analyst', label: 'cascade' },
+    })).body?.data;
+    const cascadeSession = await call('POST', '/v1/sessions', { key: cascadeKey.apiKey, body: {} });
+    const cascadeToken = cascadeSession.body?.data?.token;
+    const cascadeLive = await call('GET', '/v1/capabilities', { key: cascadeToken });
+    check('the session minted by a dedicated key works', cascadeLive.status === 200,
+      `${cascadeLive.status}`);
+
+    const killKey = await call('DELETE', `/v1/keys/${cascadeKey.id}`, { key: ownerKey });
+    check('the minting key is revoked', killKey.status === 200, `${killKey.status}`);
+    const orphaned = await call('GET', '/v1/capabilities', { key: cascadeToken });
+    check('revoking the minting key kills the sessions it opened', orphaned.status === 401,
+      `${orphaned.status}`);
+
+    // The other half of failing closed: a session whose origin cannot be found
+    // is refused rather than trusted because its own record looks intact.
+    const dangling = await call('POST', '/v1/sessions', { key: ownerKey, body: {} });
+    const danglingToken = dangling.body?.data?.token;
+    await store.mutate((state) => {
+      state.sessions[dangling.body.data.id].keyId = 'nosuchkeyatall';
+      return true;
+    });
+    const noOrigin = await call('GET', '/v1/capabilities', { key: danglingToken });
+    check('a session with no minting key fails closed', noOrigin.status === 401,
+      `${noOrigin.status}`);
+  }
+
+  // ---- 25. Session expiry, with a clock we control -------------------------
+  //
+  // Expiry has to be a property of the stored record, not of a timer that
+  // happens to be running in this process: a session minted before a restart
+  // must still be judged against its own expiry afterwards. Driving a private
+  // deployment with a mutable clock proves that directly, without sleeping.
+  {
+    const expDir = await mkdtemp(join(tmpdir(), 'redactlocal-api-exp-'));
+    const expStore = await new JsonStore(expDir).init();
+    const expQueue = createQueue({ store: expStore, runner: async () => ({}) });
+    let clock = '2026-01-01T00:00:00.000Z';
+    const expApi = createApi({
+      store: expStore,
+      queue: expQueue,
+      entitlements: ent,
+      pricing: loadPricing(),
+      billing,
+      now: () => clock,
+      // Bootstrap must be open on this private deployment or the block below
+      // has no organisation to mint a session against.
+      allowRegistration: true,
+    });
+    const expAddress = await expApi.listen(0, '127.0.0.1');
+    const expBase = `http://127.0.0.1:${expAddress.port}`;
+    try {
+      const boot = await call('POST', '/v1/orgs', { body: { name: 'Expiry Co' }, baseUrl: expBase });
+      const expOwner = boot.body?.data?.apiKey;
+      check('the expiry deployment bootstraps', boot.status === 201, `${boot.status}`);
+
+      const minted = await call('POST', '/v1/sessions', {
+        key: expOwner, body: { ttlMs: 60_000 }, baseUrl: expBase,
+      });
+      const token = minted.body?.data?.token;
+      check('a session with a 60s TTL is minted', minted.status === 201, `${minted.status}`);
+      check('the expiry reflects the requested TTL',
+        minted.body?.data?.expiresAt === '2026-01-01T00:01:00.000Z',
+        `${minted.body?.data?.expiresAt}`);
+
+      const live = await call('GET', '/v1/capabilities', { key: token, baseUrl: expBase });
+      check('the session works before its expiry', live.status === 200, `${live.status}`);
+
+      // One millisecond past expiry, the same token is dead.
+      clock = '2026-01-01T00:01:00.001Z';
+      const dead = await call('GET', '/v1/capabilities', { key: token, baseUrl: expBase });
+      check('the session stops working at its expiry', dead.status === 401, `${dead.status}`);
+
+      // The listing derives `expired` rather than storing it.
+      const listed = await call('GET', '/v1/sessions', { key: expOwner, baseUrl: expBase });
+      const row = listed.body?.data?.[0];
+      check('the listing marks the session expired', row?.expired === true, JSON.stringify(row));
+
+      // A caller cannot ask for a TTL beyond the deployment ceiling; the
+      // request is clamped rather than refused, and the stored expiry proves it.
+      clock = '2026-01-01T00:00:00.000Z';
+      const huge = await call('POST', '/v1/sessions', {
+        key: expOwner, body: { ttlMs: 365 * 24 * 60 * 60 * 1000 }, baseUrl: expBase,
+      });
+      const hugeExpiry = Date.parse(huge.body?.data?.expiresAt);
+      const ceiling = Date.parse('2026-01-01T00:00:00.000Z') + 7 * 24 * 60 * 60 * 1000;
+      check('a requested TTL is clamped to the deployment ceiling', hugeExpiry === ceiling,
+        `${huge.body?.data?.expiresAt}`);
+    } finally {
+      await expApi.close().catch(() => {});
+      await expQueue.drain(1000).catch(() => {});
+      await expStore.flush().catch(() => {});
+      await rm(expDir, { recursive: true, force: true });
+    }
+  }
+
+  // ---- 26. Per-address rate limiting --------------------------------------
   {
     const rlDir = await mkdtemp(join(tmpdir(), 'redactlocal-api-rl-'));
     const rlStore = await new JsonStore(rlDir).init();
@@ -1261,7 +1460,7 @@ try {
     }
   }
 
-  // ---- 24. Batch cancel, retry and report --------------------------------
+  // ---- 27. Batch cancel, retry and report --------------------------------
   //
   // A serial queue is what makes cancellation meaningful: with concurrency 1
   // the second job is still queued while the first runs, so the route can be

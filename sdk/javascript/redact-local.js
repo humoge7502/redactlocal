@@ -194,6 +194,33 @@ export class RedactLocalClient {
     return this._data('DELETE', `/v1/keys/${encodeURIComponent(id)}`);
   }
 
+  // ---- sessions ----------------------------------------------------------
+
+  /**
+   * Mint a short-lived session token.
+   *
+   * The returned `token` is a bearer credential with its own `rls_` prefix and
+   * is interchangeable with an API key in `Authorization`. It is returned
+   * once, so store it only for as long as the session lives. A requested role
+   * may never exceed the minting key's role.
+   */
+  async createSession({ role, ttlMs } = {}) {
+    const body = {};
+    if (role !== undefined) body.role = role;
+    if (ttlMs !== undefined) body.ttlMs = ttlMs;
+    return this._data('POST', '/v1/sessions', { body });
+  }
+
+  /** List the organisation's sessions. Never returns a secret. */
+  async listSessions() {
+    return this._data('GET', '/v1/sessions');
+  }
+
+  /** End a session. A caller may always end its own. */
+  async revokeSession(id) {
+    return this._data('DELETE', `/v1/sessions/${encodeURIComponent(id)}`);
+  }
+
   // ---- documents ---------------------------------------------------------
 
   /**

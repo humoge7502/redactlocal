@@ -442,6 +442,42 @@ try {
       JSON.stringify(Object.keys(billing || {})));
   }
 
+  // ---- 14. Sessions -----------------------------------------------------
+  //
+  // A session is the credential a browser carries instead of an API key, so
+  // the properties worth proving are the ones that make it safer: it works as
+  // a bearer credential, it is never echoed back by the API, and revoking it
+  // takes effect on the next request.
+  {
+    const minted = await owner.createSession({ ttlMs: 60_000 });
+    check('a session is minted',
+      typeof minted.token === 'string' && minted.token.startsWith('rls_'),
+      String(minted.token && minted.token.slice(0, 8)));
+    check('the session carries the caller role', minted.role === 'owner', String(minted.role));
+    check('the session states an expiry', typeof minted.expiresAt === 'string',
+      String(minted.expiresAt));
+
+    // The token is a bearer credential in its own right: a fresh client with
+    // no API key at all must be able to work with it.
+    const browser = new RedactLocalClient({ baseUrl, apiKey: minted.token });
+    const caps = await browser.capabilities();
+    check('a session authenticates a client', typeof caps.edition === 'string',
+      JSON.stringify(caps).slice(0, 120));
+
+    const sessions = await owner.listSessions();
+    check('sessions can be listed', Array.isArray(sessions), typeof sessions);
+    check('the listing never contains a session secret',
+      !JSON.stringify(sessions).includes(minted.token));
+
+    const ended = await owner.revokeSession(minted.id);
+    check('a session can be revoked', ended.revoked === true, JSON.stringify(ended));
+
+    let error = null;
+    try { await browser.capabilities(); } catch (err) { error = err; }
+    check('a revoked session is refused', error && error.code === 'unauthorized',
+      error && error.code);
+  }
+
   console.log(`${passed} passed, ${problems} failed  — JavaScript SDK`);
 } finally {
   await queue.drain(5000).catch(() => {});

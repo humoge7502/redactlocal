@@ -227,6 +227,35 @@ class RedactLocalClient:
     def revoke_key(self, key_id: str) -> Dict[str, Any]:
         return self._data("DELETE", "/v1/keys/" + urllib.parse.quote(key_id, safe=""))
 
+    # ---- sessions ----------------------------------------------------------
+
+    def create_session(
+        self, role: Optional[str] = None, ttl_ms: Optional[int] = None
+    ) -> Dict[str, Any]:
+        """Mint a short-lived session token.
+
+        The returned ``token`` is a bearer credential with its own ``rls_``
+        prefix and is interchangeable with an API key in ``Authorization``.
+        It is returned once, so store it only for as long as the session
+        lives. A requested role may never exceed the minting key's role.
+        """
+        body: Dict[str, Any] = {}
+        if role is not None:
+            body["role"] = role
+        if ttl_ms is not None:
+            body["ttlMs"] = ttl_ms
+        return self._data("POST", "/v1/sessions", body=body)
+
+    def list_sessions(self) -> Any:
+        """List the organisation's sessions. Never returns a secret."""
+        return self._data("GET", "/v1/sessions")
+
+    def revoke_session(self, session_id: str) -> Dict[str, Any]:
+        """End a session. A caller may always end its own."""
+        return self._data(
+            "DELETE", "/v1/sessions/" + urllib.parse.quote(session_id, safe="")
+        )
+
     # ---- documents ---------------------------------------------------------
 
     def upload(self, content: bytes) -> Dict[str, Any]:

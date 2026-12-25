@@ -30,6 +30,10 @@ function emptyState() {
     idempotency: {},
     reviews: {},
     batches: {},
+    // Login sessions. Stored here rather than in a cookie jar or a process
+    // map so revocation survives a restart and a token minted before a
+    // restart is still recognised after it.
+    sessions: {},
   };
 }
 
