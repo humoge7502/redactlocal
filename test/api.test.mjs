@@ -308,6 +308,13 @@ try {
     const p = await call('GET', '/v1/pricing', { key: ownerKey });
     check('pricing is marked proposed', p.body.data.proposed === true);
     check('pricing names the edition', p.body.data.edition === EDITIONS.ENTERPRISE);
+    // The offer is the figure index.html renders. If it were not served here,
+    // the page and the API would have two sources for one number.
+    const offer = p.body.data.offer;
+    check('pricing serves the configured offer', Boolean(offer) && offer.priceCents > 0,
+      JSON.stringify(offer));
+    check('the offer is marked proposed like the plans', offer.proposed === true);
+    check('the offer names a currency', /^[A-Z]{3}$/.test(offer.currency), offer.currency);
   }
 
   // ---- 13. Capabilities do not overclaim OCR.

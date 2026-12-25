@@ -132,6 +132,105 @@ export const DEFAULT_PRICING = Object.freeze({
   }),
 });
 
+/**
+ * The one directly-purchasable offer: a paid, one-hour screen-share session.
+ *
+ * This lives here rather than in `index.html` because a price that appears in
+ * markup is a price nobody can change without editing the page, and a page that
+ * disagrees with `GET /v1/pricing` is a misquote waiting to happen. The page
+ * imports this object at load time and renders it; no currency amount is
+ * written in the HTML.
+ *
+ * `checkoutUrl` is null by default. A null URL means "no checkout wired up",
+ * and the page disables the button rather than rendering a link that leads
+ * nowhere. The default `note` records, in words a customer will read, that the
+ * existing Stripe link is a test-mode placeholder — a real charge cannot happen
+ * through it, and saying so is the difference between a demo and a deception.
+ */
+export const DEFAULT_OFFER = Object.freeze({
+  id: 'screen-share-session',
+  label: 'One-hour screen-share session',
+  description: 'A one-hour screen-share where a document of yours is redacted '
+    + 'alongside you, plus a written verification procedure you can attach to a '
+    + 'compliance record. The tool above stays complete and free; nothing is withheld.',
+  priceCents: 2900,
+  currency: 'USD',
+  billingPeriod: 'one-time',
+  checkoutUrl: 'https://buy.stripe.com/test_5kQ8wPeUV7Migi1evVdnW00',
+  proposed: true,
+  note: 'Checkout is in Stripe test mode until the account is activated. The '
+    + 'button takes you to the test page; no real card is charged.',
+});
+
+const OFFER_STRING_FIELDS = Object.freeze(['id', 'label', 'description', 'billingPeriod', 'note']);
+
+/**
+ * Merge a caller-supplied offer over the defaults.
+ *
+ * Shape errors fail at startup, the same rule as `loadPricing`: a typo in an
+ * offer file must not silently fall back to the default price, because that
+ * would quote a figure the operator did not choose.
+ */
+export function loadOffer(overrides = {}) {
+  if (overrides === null || overrides === undefined) overrides = {};
+  if (!isPlainObject(overrides)) throw new TypeError('offer overrides must be an object');
+  rejectUnknownKeys(overrides, new Set([...OFFER_STRING_FIELDS, 'priceCents', 'currency',
+    'checkoutUrl', 'proposed']), 'offer');
+
+  const merged = { ...DEFAULT_OFFER, ...overrides };
+  for (const field of OFFER_STRING_FIELDS) {
+    if (typeof merged[field] !== 'string' || merged[field].length === 0) {
+      throw new TypeError(`offer.${field} must be a non-empty string`);
+    }
+  }
+  if (typeof merged.priceCents !== 'number' || !Number.isInteger(merged.priceCents)
+    || merged.priceCents < 0) {
+    throw new TypeError(`offer.priceCents must be a non-negative integer, got ${JSON.stringify(merged.priceCents)}`);
+  }
+  if (typeof merged.currency !== 'string' || !/^[A-Z]{3}$/.test(merged.currency)) {
+    throw new TypeError(`offer.currency must be a 3-letter ISO-4217 code, got ${JSON.stringify(merged.currency)}`);
+  }
+  // Only https. A checkout over plain http is a card number in the clear, and a
+  // non-URL string here would render as a dead link in the page.
+  if (merged.checkoutUrl !== null) {
+    if (typeof merged.checkoutUrl !== 'string' || !/^https:\/\//.test(merged.checkoutUrl)) {
+      throw new TypeError(`offer.checkoutUrl must be null or an https:// URL, got ${JSON.stringify(merged.checkoutUrl)}`);
+    }
+  }
+  return Object.freeze({
+    id: merged.id,
+    label: merged.label,
+    description: merged.description,
+    priceCents: merged.priceCents,
+    currency: merged.currency,
+    billingPeriod: merged.billingPeriod,
+    checkoutUrl: merged.checkoutUrl,
+    // Same rule as plan pricing: only an explicit false clears the marker.
+    proposed: merged.proposed !== false,
+    note: merged.note,
+  });
+}
+
+/**
+ * The serialisable view of an offer: what `GET /v1/pricing` may return.
+ *
+ * Mirrors `publicPricing` — an explicit field list, so an internal field added
+ * to the offer later cannot leak through a spread.
+ */
+export function publicOffer(offer) {
+  return {
+    id: offer.id,
+    label: offer.label,
+    description: offer.description,
+    priceCents: offer.priceCents,
+    currency: offer.currency,
+    billingPeriod: offer.billingPeriod,
+    checkoutUrl: offer.checkoutUrl,
+    proposed: offer.proposed,
+    note: offer.note,
+  };
+}
+
 const PLAN_NUMBER_FIELDS = Object.freeze([
   'listPriceCents',
   'includedRedactionsPerMonth',

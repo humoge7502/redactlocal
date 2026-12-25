@@ -15,6 +15,10 @@ import { extractGlyphs } from './src/text/extractor.js';
 import { findRedactionTargets, redactDocument } from './src/engine.js';
 import { validateReport, renderReportText, documentIdentifier } from './src/verify/report.js';
 import { STATUS } from './src/verify/status.js';
+// The price shown on this page comes from configuration, not from this file.
+// A number typed into markup is a number nobody can change without editing the
+// page, and a page that disagrees with GET /v1/pricing misquotes a customer.
+import { DEFAULT_OFFER } from './config/editions.mjs';
 
 const $ = (id) => document.getElementById(id);
 const drop = $('drop');
@@ -29,6 +33,48 @@ const emptyEl = $('empty');
 const reportPane = $('reportPane');
 const reportBody = $('reportBody');
 const reportSummary = $('reportSummary');
+
+// ---- the offer panel ------------------------------------------------------
+//
+// Everything rendered below is read from DEFAULT_OFFER. Two behaviours are
+// deliberate:
+//
+//   * With no checkoutUrl, the button is not rendered at all. A link that leads
+//     nowhere is worse than no link: it looks like a way to pay.
+//   * `proposed: true` appends a marker to the price, so a placeholder figure
+//     can never be read as an established, validated list price.
+
+function formatMoney(amountCents, currency) {
+  // Intl handles the currency symbol and decimal placement per locale. A
+  // hand-written "$" + cents/100 would silently mis-format any non-USD price.
+  try {
+    return new Intl.NumberFormat(undefined, { style: 'currency', currency }).format(amountCents / 100);
+  } catch {
+    // Unknown currency code: show the minor units rather than guess a symbol.
+    return `${(amountCents / 100).toFixed(2)} ${currency}`;
+  }
+}
+
+function renderOffer(offer) {
+  const panel = $('offer');
+  if (!panel) return;
+  const priceText = formatMoney(offer.priceCents, offer.currency) + (offer.proposed ? ' (proposed)' : '');
+  $('offerPrice').textContent = priceText;
+  $('offerPeriod').textContent = offer.billingPeriod === 'one-time' ? 'one time' : offer.billingPeriod;
+  $('offerDescription').textContent = offer.description;
+  $('offerNote').textContent = offer.note;
+  const buy = $('buy');
+  if (offer.checkoutUrl) {
+    buy.href = offer.checkoutUrl;
+    buy.textContent = `Book a session — ${formatMoney(offer.priceCents, offer.currency)}`;
+    buy.hidden = false;
+  } else {
+    buy.hidden = true;
+  }
+  panel.hidden = false;
+}
+
+renderOffer(DEFAULT_OFFER);
 
 let originalBytes = null;
 let fileName = 'document.pdf';

@@ -37,7 +37,7 @@ import { createApi } from './api.mjs';
 import { JsonStore } from './store.mjs';
 import { createQueue } from './jobs.mjs';
 import { createBilling } from './billing.mjs';
-import { entitlementsFor, loadPricing, EDITIONS } from '../config/editions.mjs';
+import { entitlementsFor, loadOffer, loadPricing, EDITIONS } from '../config/editions.mjs';
 import { runRedaction } from './runner.mjs';
 
 const PORT = Number(process.env.REDACTLOCAL_PORT ?? 8787);
@@ -89,6 +89,7 @@ function jobRunner(job, payload, control) {
 }
 
 const pricing = loadPricing();
+const offer = loadOffer();
 const entitlements = entitlementsFor(EDITION);
 const store = await new JsonStore(DATA_DIR).init();
 const queue = createQueue({
@@ -116,6 +117,7 @@ const api = createApi({
   queue,
   entitlements,
   pricing,
+  offer,
   billing,
   allowRegistration: ALLOW_REGISTRATION,
   trustedProxy: TRUST_PROXY,

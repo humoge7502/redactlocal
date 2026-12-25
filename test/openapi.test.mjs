@@ -249,6 +249,30 @@ try {
       && spec.paths['/v1/orgs'].post.security.length === 0);
   }
 
+  // ---- 9. The page's price comes from configuration, not from markup ----
+  //
+  // The requirement is that proposed pricing be configurable. A price written
+  // into `index.html` fails that requirement twice: it cannot be changed
+  // without editing markup, and it silently disagrees with the API the moment
+  // someone edits either side. These assertions close both holes.
+  {
+    const html = await readFile(new URL('../index.html', import.meta.url), 'utf8');
+    const js = await readFile(new URL('../app.js', import.meta.url), 'utf8');
+
+    // A currency amount in markup or in the page's own script. Comments are
+    // stripped first so a comment that *explains* the rule cannot trip it.
+    const withoutComments = (s) => s.replace(/<!--[\s\S]*?-->/g, '').replace(/\/\*[\s\S]*?\*\//g, '')
+      .replace(/(^|[^:])\/\/.*$/gm, '$1');
+    const money = /\$\s?\d/;
+    check('index.html names no currency amount', !money.test(withoutComments(html)),
+      (withoutComments(html).match(money) || [])[0]);
+    check('app.js names no currency amount', !money.test(withoutComments(js)),
+      (withoutComments(js).match(money) || [])[0]);
+
+    check('the page renders the offer from the config module',
+      /from '\.\/config\/editions\.mjs'/.test(js) && /DEFAULT_OFFER/.test(js));
+  }
+
   console.log(`${passed} passed, ${problems} failed  — OpenAPI contract`);
 } finally {
   await queue.drain(1000).catch(() => {});

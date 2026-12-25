@@ -32,7 +32,7 @@ import { assertQuota, periodFor, recordUsage, usageFor } from './metering.mjs';
 import {
   ApiError, ERROR_STATUS, badRequest, forbidden, notFound, notEntitled, successEnvelope, errorEnvelope,
 } from './errors.mjs';
-import { FEATURES, isEntitled, publicPricing } from '../config/editions.mjs';
+import { DEFAULT_OFFER, FEATURES, isEntitled, publicOffer, publicPricing } from '../config/editions.mjs';
 import { documentIdentifier, renderReportText } from '../src/verify/report.js';
 import { VERIFICATION_CHECKS } from '../src/verify/verify.js';
 import { ENGINE_VERSION, POLICY_VERSION } from '../src/version.js';
@@ -293,6 +293,11 @@ export function createApi({
   queue,
   entitlements,
   pricing,
+  // The one directly-purchasable offer (a paid session). Defaulted rather than
+  // required so an embedding test that only cares about other routes does not
+  // have to construct one; a deployment passes `loadOffer()` so the figure is
+  // configurable in one place.
+  offer = DEFAULT_OFFER,
   billing,
   now = () => new Date().toISOString(),
   version = { engine: ENGINE_VERSION, policy: POLICY_VERSION },
@@ -1890,7 +1895,15 @@ export function createApi({
 
   route('GET', /^\/v1\/pricing$/, async (ctx) => {
     requireCaller(ctx.req);
-    return { body: successEnvelope(publicPricing(pricing, entitlements.edition)) };
+    return {
+      body: successEnvelope({
+        ...publicPricing(pricing, entitlements.edition),
+        // The same figure index.html renders. Including it here means a client
+        // can verify the page has not drifted from the configuration — and
+        // that the page never had a number of its own to drift to.
+        offer: publicOffer(offer),
+      }),
+    };
   });
 
   route('GET', /^\/v1\/billing$/, async (ctx) => {

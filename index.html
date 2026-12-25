@@ -90,11 +90,14 @@
     <div class="fact"><span class="dot">&#9679;</span><span><b>History is discarded.</b> The file is rewritten from scratch, not patched, so no earlier revision survives.</span></div>
     <div class="fact"><span class="dot">&#9679;</span><span><b>Verifiable.</b> Open the output, select all, copy: the redacted string will not paste.</span></div>
 
-    <div class="price">
-      <div class="amt">$29 <span style="font-size:13px;font-weight:400;color:var(--muted)">one time</span></div>
-      <div class="why">The tool above is complete and free: nothing is withheld. $29 buys a one-hour screen-share where I redact a document of yours alongside you, plus a written verification procedure you can attach to a compliance record.</div>
-      <a class="buy" id="buy" href="https://buy.stripe.com/test_5kQ8wPeUV7Migi1evVdnW00" rel="noopener">Book a session &mdash; $29</a>
-      <div class="why" style="margin-top:6px">Checkout is in Stripe test mode until the account is activated. The button takes you to the test page; no real card is charged.</div>
+    <!-- The price, period, copy and checkout URL are rendered from
+         config/editions.mjs at load time. Nothing here names a figure, so the
+         page and GET /v1/pricing cannot drift apart. -->
+    <div class="price" id="offer" hidden>
+      <div class="amt"><span id="offerPrice"></span> <span id="offerPeriod" style="font-size:13px;font-weight:400;color:var(--muted)"></span></div>
+      <div class="why" id="offerDescription"></div>
+      <a class="buy" id="buy" href="#" rel="noopener" hidden></a>
+      <div class="why" id="offerNote" style="margin-top:6px"></div>
     </div>
   </aside>
 
