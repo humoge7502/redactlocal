@@ -1184,6 +1184,76 @@ try {
       JSON.stringify(again));
   }
 
+  // ---- 23. Per-address rate limiting --------------------------------------
+  {
+    const rlDir = await mkdtemp(join(tmpdir(), 'redactlocal-api-rl-'));
+    const rlStore = await new JsonStore(rlDir).init();
+    const rlQueue = createQueue({
+      store: rlStore,
+      runner: (job, payload) => runRedaction(payload.bytes, payload.selection),
+    });
+
+    // Without a trusted proxy the address comes from the socket, and the
+    // X-Forwarded-For header must be ignored: honouring it by default would
+    // let any caller forge an address and dodge the limit.
+    const strict = createApi({
+      store: rlStore, queue: rlQueue, entitlements: entitlements(),
+      pricing: loadPricing(), billing, rateLimits: { perAddressPerMinute: 3 },
+    });
+    const strictBase = `http://127.0.0.1:${(await strict.listen(0, '127.0.0.1')).port}`;
+    try {
+      const statuses = [];
+      for (let i = 0; i < 3; i++) {
+        statuses.push((await call('GET', '/healthz', { baseUrl: strictBase })).status);
+      }
+      check('requests under the address limit succeed', statuses.every((s) => s === 200),
+        JSON.stringify(statuses));
+
+      const over = await call('GET', '/healthz', { baseUrl: strictBase });
+      check('the address limit refuses the next request', over.status === 429, `${over.status}`);
+      check('the refusal is coded rate_limited', over.body?.error?.code === 'rate_limited',
+        JSON.stringify(over.body).slice(0, 160));
+      check('the refusal carries a retry-after header', over.headers.get('retry-after') !== null,
+        String(over.headers.get('retry-after')));
+
+      const forged = await call('GET', '/healthz', {
+        baseUrl: strictBase, headers: { 'x-forwarded-for': '203.0.113.9' },
+      });
+      check('X-Forwarded-For is ignored without a trusted proxy', forged.status === 429,
+        `${forged.status}`);
+    } finally {
+      await strict.close().catch(() => {});
+    }
+
+    // With trustedProxy stated, each forwarded address gets its own bucket.
+    const proxied = createApi({
+      store: rlStore, queue: rlQueue, entitlements: entitlements(),
+      pricing: loadPricing(), billing, trustedProxy: true,
+      rateLimits: { perAddressPerMinute: 2 },
+    });
+    const proxiedBase = `http://127.0.0.1:${(await proxied.listen(0, '127.0.0.1')).port}`;
+    try {
+      const one = { 'x-forwarded-for': '198.51.100.1' };
+      for (let i = 0; i < 2; i++) {
+        const r = await call('GET', '/healthz', { baseUrl: proxiedBase, headers: one });
+        check(`forwarded client request ${i + 1} is under its limit`, r.status === 200, `${r.status}`);
+      }
+      const blocked = await call('GET', '/healthz', { baseUrl: proxiedBase, headers: one });
+      check('a forwarded client is limited on its own bucket', blocked.status === 429,
+        `${blocked.status}`);
+      const other = await call('GET', '/healthz', {
+        baseUrl: proxiedBase, headers: { 'x-forwarded-for': '198.51.100.2' },
+      });
+      check('a different forwarded client has its own bucket', other.status === 200,
+        `${other.status}`);
+    } finally {
+      await proxied.close().catch(() => {});
+      await rlQueue.drain(5000).catch(() => {});
+      await rlStore.flush().catch(() => {});
+      await rm(rlDir, { recursive: true, force: true });
+    }
+  }
+
   console.log(`${passed} passed, ${problems} failed  — API contract`);
 } finally {
   await api.close().catch(() => {});

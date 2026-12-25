@@ -153,7 +153,24 @@ landed in the API instead, and the OCR adapter does not exist at all.
       record shares the hash, audited as `document.deleted`; covered by the
       document-deletion block of `test/api.test.mjs` and both SDK suites.
 - [x] Metrics endpoint — `GET /v1/metrics` in `server/api.mjs` (requires `audit:read` + `AUDIT_LOG`): per-tenant counts only — documents, jobs and reviews by status, batches, keys, audit chain state, current-period usage. Never returns document content; covered by the metrics block of `test/api.test.mjs` and both SDK suites.
-- [ ] Per-job timeouts, per-IP rate limits, shared rate-limit counter.
+- [x] Per-address rate limiting — `server/api.mjs` keeps a sliding one-minute
+      window per API key (`RATE_MAX_REQUESTS`, 600/min) and per client address
+      (`RATE_MAX_REQUESTS_PER_ADDRESS`, 1800/min — deliberately higher, so a
+      shared NAT address is throttled only after a single client on it would
+      already have been). `X-Forwarded-For` is read only when `trustedProxy` is
+      set, so a client cannot choose its own bucket by forging a header. The
+      address check runs before route matching, so an unauthenticated flood is
+      absorbed without touching the router. Both ceilings are configurable
+      (`REDACTLOCAL_RATE_PER_KEY`, `REDACTLOCAL_RATE_PER_ADDRESS`) and
+      `REDACTLOCAL_TRUST_PROXY=1` enables the forwarded-address bucket.
+      Expired buckets are swept opportunistically, so there is no timer to
+      leak. Exceeding either ceiling returns 429 `rate_limited` with
+      `retry-after`. Covered by the per-address rate-limiting block of
+      `test/api.test.mjs`. The counters are in-process.
+- [ ] Per-job timeouts.
+- [ ] Shared rate-limit counter — required before running more than one API
+      process behind a load balancer, since each process currently keeps its
+      own windows.
 - [x] OpenAPI 3.1 specification — `openapi/spec.json`, 27 paths / 31 operations
       matching the live router, full request/response schemas and the 15-code
       error vocabulary. `test/openapi.test.mjs` compares the document with

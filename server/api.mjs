@@ -46,6 +46,12 @@ const DOCUMENT_LIMIT = Math.min(64 << 20, LIMITS.maxInputBytes);
 const HASH = /^[0-9a-f]{64}$/;
 const RATE_WINDOW_MS = 60_000;
 const RATE_MAX_REQUESTS = 600;
+/**
+ * Address-wide ceiling. Deliberately above the per-key one: a shared NAT where
+ * one noisy client lives should be throttled only after that client alone
+ * would have been.
+ */
+const RATE_MAX_REQUESTS_PER_ADDRESS = 1800;
 
 function readBody(req, limit) {
   return new Promise((resolve, reject) => {
@@ -280,9 +286,20 @@ export function createApi({
   now = () => new Date().toISOString(),
   version = { engine: ENGINE_VERSION, policy: POLICY_VERSION },
   allowRegistration = false,
+  // Set only when the operator states a trusted reverse proxy sits in front,
+  // so X-Forwarded-For may be believed. Default false: honouring the header
+  // unconditionally would let any caller forge an address and dodge the limit.
+  trustedProxy = false,
+  // Test seams. Finite values override the module defaults.
+  rateLimits = {},
 }) {
   const audit = createAuditLog(store);
   const rate = new Map();
+  let lastSweep = 0;
+  const perKeyLimit = Number.isFinite(rateLimits.perKeyPerMinute)
+    ? rateLimits.perKeyPerMinute : RATE_MAX_REQUESTS;
+  const perAddressLimit = Number.isFinite(rateLimits.perAddressPerMinute)
+    ? rateLimits.perAddressPerMinute : RATE_MAX_REQUESTS_PER_ADDRESS;
 
   function requireCaller(req) {
     const presented = bearer(req);
@@ -303,23 +320,68 @@ export function createApi({
   }
 
   /**
-   * Fixed-window limiter keyed by API key id. In-memory on purpose: a shared
-   * counter would be a dependency, and a single process is the deployment shape
-   * this store already assumes.
+   * Fixed-window limiter. In-memory on purpose: a shared counter would be a
+   * dependency, and a single process is the deployment shape this store
+   * already assumes.
+   *
+   * Two scopes: per API key, and per client address. The key scope alone left
+   * an unauthenticated flood unthrottled — an attacker never presents a key,
+   * so no bucket ever increments. The address scope catches that, and also
+   * stops one host cycling through keys it holds.
+   *
+   * Stale buckets are swept opportunistically rather than on a timer, so an
+   * idle server holds no memory and a busy one cannot accumulate keys forever.
    */
-  function checkRate(keyId) {
-    const at = Date.now();
-    const bucket = rate.get(keyId);
+  function sweepBuckets(at) {
+    if (at - lastSweep < RATE_WINDOW_MS) return;
+    lastSweep = at;
+    for (const [key, bucket] of rate) {
+      if (at - bucket.start >= RATE_WINDOW_MS) rate.delete(key);
+    }
+  }
+
+  function hit(bucketKey, limit, at) {
+    const bucket = rate.get(bucketKey);
     if (!bucket || at - bucket.start >= RATE_WINDOW_MS) {
-      rate.set(keyId, { start: at, count: 1 });
+      rate.set(bucketKey, { start: at, count: 1 });
       return;
     }
     bucket.count += 1;
-    if (bucket.count > RATE_MAX_REQUESTS) {
+    if (bucket.count > limit) {
       throw new ApiError('rate_limited',
-        `Rate limit of ${RATE_MAX_REQUESTS} requests per minute exceeded`,
+        `Rate limit of ${limit} requests per minute exceeded`,
         { headers: { 'retry-after': String(Math.ceil((bucket.start + RATE_WINDOW_MS - at) / 1000)) } });
     }
+  }
+
+  function checkRate(keyId) {
+    const at = Date.now();
+    sweepBuckets(at);
+    hit(`key:${keyId}`, perKeyLimit, at);
+  }
+
+  /**
+   * The client's address.
+   *
+   * X-Forwarded-For is only honoured when the operator states a trusted proxy
+   * is in front of this process. Trusting it by default would let any caller
+   * forge an address and dodge the limit entirely.
+   */
+  function clientAddress(req) {
+    if (trustedProxy) {
+      const forwarded = req.headers['x-forwarded-for'];
+      if (typeof forwarded === 'string' && forwarded.length > 0) {
+        const first = forwarded.split(',')[0].trim();
+        if (first) return first;
+      }
+    }
+    return req.socket && req.socket.remoteAddress ? req.socket.remoteAddress : 'unknown';
+  }
+
+  function checkAddressRate(req) {
+    const at = Date.now();
+    sweepBuckets(at);
+    hit(`ip:${clientAddress(req)}`, perAddressLimit, at);
   }
 
   async function putObject(bytes) {
@@ -1595,6 +1657,18 @@ export function createApi({
       });
       res.end(body);
     };
+
+    // The address-wide limit runs before route matching: an unauthenticated
+    // flood never reaches a handler, so a per-key bucket alone would never see
+    // it. Matching stays inside the try below so handler errors are unchanged.
+    try {
+      checkAddressRate(req);
+    } catch (err) {
+      send(err instanceof ApiError ? err.status : 500,
+        errorEnvelope(err, requestId),
+        err instanceof ApiError ? err.headers : undefined);
+      return;
+    }
 
     const matched = routes.find((r) => r.method === req.method && r.pattern.test(url.pathname));
     if (!matched) {

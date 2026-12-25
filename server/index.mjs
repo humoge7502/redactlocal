@@ -8,6 +8,14 @@
 //   REDACTLOCAL_EDITION    community | enterprise (default community)
 //   REDACTLOCAL_ALLOW_REG  "1" to enable one-shot organisation bootstrap
 //   REDACTLOCAL_CONCURRENCY  redaction jobs run at once (default 1)
+//   REDACTLOCAL_TRUST_PROXY  "1" only when a reverse proxy you control sits in
+//                          front of this process. Enables X-Forwarded-For for
+//                          per-address rate limiting. Off by default: honouring
+//                          that header unconditionally would let any caller
+//                          forge an address and dodge the limit.
+//   REDACTLOCAL_RATE_PER_KEY      requests/minute per API key (default 600)
+//   REDACTLOCAL_RATE_PER_ADDRESS  requests/minute per client address (default 1800)
+//   REDACTLOCAL_RETENTION_INTERVAL_MS  retention sweep cadence (default hourly)
 //
 // The default bind address is loopback on purpose. Binding 0.0.0.0 by default
 // would put an unauthenticated bootstrap endpoint on the network the moment
@@ -35,6 +43,14 @@ const EDITION = process.env.REDACTLOCAL_EDITION === EDITIONS.ENTERPRISE
   : EDITIONS.COMMUNITY;
 const ALLOW_REGISTRATION = process.env.REDACTLOCAL_ALLOW_REG === '1';
 const CONCURRENCY = Number(process.env.REDACTLOCAL_CONCURRENCY ?? 1);
+// Trust the proxy header only when the operator says a proxy they control is
+// in front. Off by default: a forged X-Forwarded-For would otherwise let any
+// caller pick its own rate-limit bucket.
+const TRUST_PROXY = process.env.REDACTLOCAL_TRUST_PROXY === '1';
+const RATE_PER_KEY = Number(process.env.REDACTLOCAL_RATE_PER_KEY ?? 600);
+const RATE_PER_ADDRESS = Number(process.env.REDACTLOCAL_RATE_PER_ADDRESS ?? 1800);
+// 0 disables the periodic sweep; the startup sweep still runs.
+const RETENTION_INTERVAL_MS = Number(process.env.REDACTLOCAL_RETENTION_INTERVAL_MS ?? 60 * 60 * 1000);
 
 if (!Number.isInteger(PORT) || PORT < 1 || PORT > 65535) {
   process.stderr.write(
@@ -88,14 +104,18 @@ const api = createApi({
   pricing,
   billing,
   allowRegistration: ALLOW_REGISTRATION,
+  trustedProxy: TRUST_PROXY,
+  rateLimits: {
+    perKeyPerMinute: RATE_PER_KEY,
+    perAddressPerMinute: RATE_PER_ADDRESS,
+  },
 });
 
 const address = await api.listen(PORT, HOST);
 
 // Retention enforcement. Runs once at startup and then on an interval; the
-// interval is unref'd so it never keeps the process alive by itself. A
-// deployment that wants a different cadence can set REDACTLOCAL_RETENTION_MS.
-const RETENTION_INTERVAL_MS = Number(process.env.REDACTLOCAL_RETENTION_INTERVAL_MS ?? 60 * 60 * 1000);
+// interval is unref'd so it never keeps the process alive by itself. The
+// cadence is read from REDACTLOCAL_RETENTION_INTERVAL_MS above.
 if (Number.isFinite(entitlements.retentionDays) && entitlements.retentionDays > 0) {
   const sweep = () => {
     api.purgeExpired().then((r) => {
