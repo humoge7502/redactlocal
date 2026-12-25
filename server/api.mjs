@@ -190,6 +190,10 @@ function publicJob(job) {
     updatedAt: job.updatedAt,
     startedAt: job.startedAt ?? null,
     finishedAt: job.finishedAt ?? null,
+    // Set on a job created by a batch retry, naming the attempt it replaces.
+    // Published because a caller that cannot see the lineage cannot tell a
+    // retried document from a duplicated one.
+    retriedFrom: job.retriedFrom ?? null,
     inputBytes: job.inputBytes ?? null,
     result: job.result ?? null,
     error: job.error ?? null,
@@ -487,7 +491,11 @@ export function createApi({
     return null;
   }
 
-  function enqueueRedaction(caller, documentId, selection, at, period) {
+  // `extra` carries additional record fields — a retry's `retriedFrom` is the
+  // only user today. It is a separate argument rather than part of `selection`
+  // so a caller cannot smuggle a persisted field into the payload, which is the
+  // half that must never reach disk.
+  function enqueueRedaction(caller, documentId, selection, at, period, extra = null) {
     const record = ownedDocument(documentId, caller.org.id);
     return readFile(objectPath(documentId)).then(async (bytes) => {
       const bytesView = new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -502,6 +510,7 @@ export function createApi({
         kind: 'redaction',
         inputBytes: bytesView.length,
         documentId,
+        ...(extra || {}),
       }, { bytes: bytesView, selection });
       record.jobs = (record.jobs || 0) + 1;
       return job;
@@ -1379,7 +1388,11 @@ export function createApi({
       .map(publicJob);
     return {
       id: batch.id,
-      status: batch.status,
+      // Derived, never stored. `batch.status` was never written at all: both
+      // routes computed the status separately and spread it over this field,
+      // which worked only because they both remembered to. Deriving it here
+      // means the cancel and retry paths cannot reintroduce the hole.
+      status: batchStatus(batch.jobIds),
       createdAt: batch.createdAt,
       updatedAt: batch.updatedAt,
       counts: {
@@ -1397,10 +1410,17 @@ export function createApi({
    * Derive a batch's status from its children rather than storing it twice.
    * A stored status can drift from the jobs it describes; a computed one
    * cannot.
+   *
+   * `cancelled` is separate from `partial` on purpose: a batch whose every job
+   * was withdrawn before starting contains no failure, and reporting it as a
+   * partial success would describe work that never ran as work that went wrong.
    */
   function batchStatus(jobIds) {
     const jobs = jobIds.map((id) => store.state.jobs[id]).filter(Boolean);
+    if (jobs.length === 0) return 'empty';
     if (jobs.some((j) => j.status === 'queued' || j.status === 'running')) return 'running';
+    const refused = jobs.filter((j) => j.status === 'refused').length;
+    if (refused === jobs.length) return 'cancelled';
     if (jobs.some((j) => j.status === 'failed' || j.status === 'refused')) return 'partial';
     return 'complete';
   }
@@ -1492,6 +1512,194 @@ export function createApi({
     return {
       body: successEnvelope({ ...publicBatch(batch), status: batchStatus(batch.jobIds) }),
     };
+  });
+
+  // ---- batch cancel / retry / report --------------------------------------
+  //
+  // Cancellation is deliberately partial. Only a job that has not started can
+  // be withdrawn: a running redaction holds the workspace and half-rewritten
+  // streams, and reporting it as stopped would be a false statement about what
+  // happened to that document. The response names how many jobs were cancelled,
+  // how many were already running, and how many had finished, rather than
+  // claiming the whole batch stopped.
+
+  route('POST', /^\/v1\/batches\/([^/]+)\/cancel$/, async (ctx) => {
+    const caller = requireCaller(ctx.req);
+    requirePermission(caller, PERMISSION.DOCUMENT_WRITE);
+    requireFeature(FEATURES.BATCH);
+    checkRate(caller.keyRecord.id);
+    const batch = ownedBatch(ctx.params[0], caller.org.id);
+
+    const cancelled = [];
+    const running = [];
+    const unsettled = [];
+    for (const id of batch.jobIds) {
+      const outcome = await queue.cancel(id);
+      if (outcome.cancelled) cancelled.push(id);
+      else if (outcome.reason === 'running') running.push(id);
+      else unsettled.push(id);
+    }
+
+    if (cancelled.length === 0) {
+      // Nothing could be withdrawn. A batch that is entirely running is not an
+      // error the caller caused, but it is not a success either: say which it is.
+      if (running.length > 0) {
+        throw new ApiError('conflict',
+          `${running.length} job(s) are already running and cannot be cancelled; `
+          + 'each is bounded by the deployment\'s job timeout');
+      }
+      throw new ApiError('conflict', 'Every job in this batch has already finished');
+    }
+
+    const at = now();
+    await store.mutate((state) => {
+      const b = state.batches[batch.id];
+      if (b) b.updatedAt = at;
+      audit.append({
+        at, actorId: caller.keyRecord.id, orgId: caller.org.id, action: 'batch.cancelled',
+        target: batch.id, outcome: 'success',
+        meta: { cancelled: cancelled.length, running: running.length, settled: unsettled.length },
+      });
+      return true;
+    });
+
+    return {
+      body: successEnvelope({
+        ...publicBatch(store.state.batches[batch.id]),
+        cancelled: cancelled.length,
+        running: running.length,
+        alreadySettled: unsettled.length,
+      }),
+    };
+  });
+
+  // A retry cannot reuse the original selection: selections are never written to
+  // disk (a selection is the answer key for the document it unlocks), so by the
+  // time a job has settled the payload is gone. The caller therefore supplies
+  // the selection again. Silently retrying with a guessed or empty selection
+  // would redact the wrong thing and report it clean.
+  route('POST', /^\/v1\/batches\/([^/]+)\/retry$/, async (ctx) => {
+    const caller = requireCaller(ctx.req);
+    requirePermission(caller, PERMISSION.DOCUMENT_WRITE);
+    requireFeature(FEATURES.BATCH);
+    checkRate(caller.keyRecord.id);
+    const batch = ownedBatch(ctx.params[0], caller.org.id);
+
+    const body = await readJSON(ctx.req);
+    const selection = parseSelection(body);
+
+    const retryable = batch.jobIds
+      .map((id) => store.state.jobs[id])
+      .filter((job) => job && (job.status === 'failed' || job.status === 'refused'));
+    if (retryable.length === 0) {
+      throw new ApiError('conflict', 'This batch has no failed or cancelled jobs to retry');
+    }
+
+    // Same all-or-nothing contract as creation: resolve every document and
+    // check the whole quota before the first job is enqueued, so a refusal
+    // leaves no partial work behind.
+    for (const job of retryable) ownedDocument(job.documentId, caller.org.id);
+    const at = now();
+    const period = periodFor(at);
+    try {
+      assertQuota(store.state, caller.org.id, period, retryable.length,
+        entitlements.includedRedactionsPerMonth);
+    } catch (err) {
+      throw quotaWrapped(err) || err;
+    }
+
+    const created = [];
+    for (const job of retryable) {
+      // The replacement records which attempt it supersedes, so a report reader
+      // can follow one document's attempts without the failed job having to stay
+      // in jobIds (which would pin the batch at `partial` forever).
+      created.push(await enqueueRedaction(
+        caller, job.documentId, selection, at, period, { retriedFrom: job.id },
+      ));
+    }
+
+    const superseded = retryable.map((job) => job.id);
+    await store.mutate((state) => {
+      const b = state.batches[batch.id];
+      if (b) {
+        // Supersede rather than append. A batch's status is derived from its
+        // jobIds, so leaving a failed attempt in that list would pin the batch
+        // at `partial` forever no matter how the retry turned out — and a second
+        // retry would re-enqueue the same failed jobs again. The originals move
+        // to a history list, which keeps the batch accounting for every document
+        // it was ever given instead of quietly forgetting the attempts.
+        b.jobIds = [
+          ...b.jobIds.filter((id) => !superseded.includes(id)),
+          ...created.map((j) => j.id),
+        ];
+        b.supersededJobIds = [...(b.supersededJobIds ?? []), ...superseded];
+        b.updatedAt = at;
+      }
+      recordUsage(state, caller.org.id, period, { documents: created.length });
+      audit.append({
+        at, actorId: caller.keyRecord.id, orgId: caller.org.id, action: 'batch.retried',
+        target: batch.id, outcome: 'success',
+        meta: {
+          retried: created.length,
+          terms: selection.terms.length,
+          patterns: selection.patterns.length,
+          rects: selection.rects.length,
+        },
+      });
+      return true;
+    });
+
+    return {
+      status: 202,
+      body: successEnvelope({ ...publicBatch(store.state.batches[batch.id]), retried: created.length }),
+    };
+  });
+
+  /**
+   * A per-batch report bundle: one manifest describing every job, suitable for
+   * attaching to a hand-off or a compliance record.
+   *
+   * A single JSON document rather than an archive. Compressing per-document
+   * reports into a container would mean adding a zip writer — a dependency
+   * sitting next to confidential bytes — for no audit value the manifest does
+   * not already carry. The manifest holds ids, statuses, verdicts, check
+   * outcomes and counts; it never holds a selection, a matched value or any
+   * document content.
+   */
+  route('GET', /^\/v1\/batches\/([^/]+)\/report$/, async (ctx) => {
+    const caller = requireCaller(ctx.req);
+    requirePermission(caller, PERMISSION.DOCUMENT_READ);
+    requireFeature(FEATURES.BATCH);
+    const batch = ownedBatch(ctx.params[0], caller.org.id);
+    const jobs = batch.jobIds.map((id) => store.state.jobs[id]).filter(Boolean);
+
+    const manifest = {
+      batch: {
+        id: batch.id,
+        status: batchStatus(batch.jobIds),
+        createdAt: batch.createdAt,
+        updatedAt: batch.updatedAt,
+      },
+      generatedAt: now(),
+      engineVersion: version.engine,
+      policyVersion: version.policy,
+      counts: publicBatch(batch).counts,
+      documents: jobs.map((job) => ({
+        jobId: job.id,
+        documentId: job.documentId ?? null,
+        status: job.status,
+        createdAt: job.createdAt,
+        startedAt: job.startedAt ?? null,
+        finishedAt: job.finishedAt ?? null,
+        retriedFrom: job.retriedFrom ?? null,
+        verificationStatus: job.report ? job.report.status : null,
+        outputDocumentId: job.report ? job.report.documentId : null,
+        checks: job.report ? job.report.checks : null,
+        summary: job.report ? job.report.summary : null,
+        error: job.error ?? null,
+      })),
+    };
+    return { body: successEnvelope(manifest) };
   });
 
   // ---- audit / usage / pricing / billing ----------------------------------

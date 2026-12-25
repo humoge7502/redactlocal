@@ -1261,6 +1261,152 @@ try {
     }
   }
 
+  // ---- 24. Batch cancel, retry and report --------------------------------
+  //
+  // A serial queue is what makes cancellation meaningful: with concurrency 1
+  // the second job is still queued while the first runs, so the route can be
+  // shown to withdraw exactly the part that had not started and to name the
+  // part that had. The runner is gated, so the first job cannot finish before
+  // the assertions run.
+  {
+    const gateDir = await mkdtemp(join(tmpdir(), 'redactlocal-api-gate-'));
+    const gateStore = await new JsonStore(gateDir).init();
+    let openGate = null;
+    const gate = new Promise((resolve) => { openGate = resolve; });
+    const gateQueue = createQueue({
+      store: gateStore,
+      concurrency: 1,
+      runner: async (job, payload) => {
+        await gate;
+        return runRedaction(payload.bytes, payload.selection);
+      },
+    });
+    const gateApi = createApi({
+      store: gateStore, queue: gateQueue, entitlements: ent,
+      pricing: loadPricing(), billing, allowRegistration: true,
+    });
+    const gateBase = `http://127.0.0.1:${(await gateApi.listen(0, '127.0.0.1')).port}`;
+
+    try {
+      const boot = await call('POST', '/v1/orgs', { baseUrl: gateBase, body: { name: 'Gate Co' } });
+      const gateKey = boot.body.data.apiKey;
+
+      const up = await call('POST', '/v1/documents', {
+        baseUrl: gateBase, key: gateKey, raw: Buffer.from(text.bytes),
+      });
+      check('a cancel-test document uploads', up.status === 201, `${up.status}`);
+      const gateDocId = up.body.data.documentId;
+
+      const created = await call('POST', '/v1/batches', {
+        baseUrl: gateBase, key: gateKey,
+        body: { documentIds: [gateDocId, gateDocId], terms: [secret] },
+      });
+      check('the gated batch is created', created.status === 202, `${created.status}`);
+      const gateBatch = created.body.data;
+
+      // First job holds the only slot; the second never started.
+      const cancel = await call('POST', `/v1/batches/${gateBatch.id}/cancel`, {
+        baseUrl: gateBase, key: gateKey,
+      });
+      check('a partially started batch can be partially cancelled', cancel.status === 200,
+        `${cancel.status} ${JSON.stringify(cancel.body).slice(0, 200)}`);
+      check('exactly the queued job is withdrawn', cancel.body?.data?.cancelled === 1,
+        JSON.stringify(cancel.body?.data?.cancelled));
+      check('the running job is reported as not cancellable', cancel.body?.data?.running === 1,
+        JSON.stringify(cancel.body?.data?.running));
+      const refusedJob = (cancel.body?.data?.jobs ?? []).find((j) => j.status === 'refused');
+      check('a withdrawn job is refused rather than deleted', Boolean(refusedJob),
+        JSON.stringify((cancel.body?.data?.jobs ?? []).map((j) => j.status)));
+      check('the withdrawn job carries a cancellation error',
+        refusedJob?.error?.code === 'cancelled', JSON.stringify(refusedJob?.error));
+
+      // The selection is never persisted, so a retry has to restate it. An
+      // empty body is a refusal, not an implicit repeat of the last request.
+      const retryNoSelect = await call('POST', `/v1/batches/${gateBatch.id}/retry`, {
+        baseUrl: gateBase, key: gateKey, body: {},
+      });
+      check('retry without a selection is refused', retryNoSelect.status === 400,
+        `${retryNoSelect.status}`);
+
+      const retry = await call('POST', `/v1/batches/${gateBatch.id}/retry`, {
+        baseUrl: gateBase, key: gateKey, body: { terms: [secret] },
+      });
+      check('a retry is accepted', retry.status === 202,
+        `${retry.status} ${JSON.stringify(retry.body).slice(0, 200)}`);
+      check('the retry re-enqueued only the withdrawn job', retry.body?.data?.retried === 1,
+        JSON.stringify(retry.body?.data?.retried));
+      check('the retry names the attempt it replaces',
+        (retry.body?.data?.jobs ?? []).some((j) => j.retriedFrom === refusedJob?.id),
+        JSON.stringify((retry.body?.data?.jobs ?? []).map((j) => j.retriedFrom)));
+      check('the superseded attempt leaves the live job list',
+        !(retry.body?.data?.jobs ?? []).some((j) => j.id === refusedJob?.id),
+        JSON.stringify((retry.body?.data?.jobs ?? []).map((j) => j.id)));
+
+      openGate();
+      await gateQueue.drain(15000);
+
+      const fetched = await call('GET', `/v1/batches/${gateBatch.id}`, {
+        baseUrl: gateBase, key: gateKey,
+      });
+      check('the retried batch completes', fetched.body?.data?.status === 'complete',
+        fetched.body?.data?.status);
+
+      const report = await call('GET', `/v1/batches/${gateBatch.id}/report`, {
+        baseUrl: gateBase, key: gateKey,
+      });
+      check('a batch report is readable', report.status === 200, `${report.status}`);
+      const manifest = report.body?.data ?? {};
+      check('the manifest covers every live job',
+        Array.isArray(manifest.documents) && manifest.documents.length === 2,
+        JSON.stringify(manifest.documents?.length));
+      check('the manifest carries per-check outcomes',
+        (manifest.documents ?? []).every((d) => d.checks !== null
+          && JSON.stringify(d.checks).includes('text-extraction')),
+        JSON.stringify((manifest.documents ?? []).map((d) => typeof d.checks)));
+      check('the manifest records the verdict',
+        (manifest.documents ?? []).every((d) => d.verificationStatus === 'VERIFIED'),
+        JSON.stringify((manifest.documents ?? []).map((d) => d.verificationStatus)));
+      check('the manifest names the engine and policy versions',
+        typeof manifest.engineVersion === 'string' && typeof manifest.policyVersion === 'string');
+      check('the manifest never contains the literal', !JSON.stringify(report.body).includes(secret));
+
+      // With nothing left in flight, both operations have nothing to act on.
+      const cancelDone = await call('POST', `/v1/batches/${gateBatch.id}/cancel`, {
+        baseUrl: gateBase, key: gateKey,
+      });
+      check('a finished batch refuses cancellation', cancelDone.status === 409, `${cancelDone.status}`);
+      const retryDone = await call('POST', `/v1/batches/${gateBatch.id}/retry`, {
+        baseUrl: gateBase, key: gateKey, body: { terms: [secret] },
+      });
+      check('a clean batch refuses a retry', retryDone.status === 409, `${retryDone.status}`);
+
+      // RBAC and authentication.
+      const viewerMint = await call('POST', '/v1/keys', {
+        baseUrl: gateBase, key: gateKey, body: { role: 'viewer', label: 'gate-viewer' },
+      });
+      const gateViewer = viewerMint.body.data.apiKey;
+      const asViewer = await call('POST', `/v1/batches/${gateBatch.id}/cancel`, {
+        baseUrl: gateBase, key: gateViewer,
+      });
+      check('a viewer cannot cancel a batch', asViewer.status === 403, `${asViewer.status}`);
+      const anon = await call('POST', `/v1/batches/${gateBatch.id}/cancel`, { baseUrl: gateBase });
+      check('cancellation requires authentication', anon.status === 401, `${anon.status}`);
+
+      const auditGate = await call('GET', '/v1/audit?limit=500', { baseUrl: gateBase, key: gateKey });
+      const gateActions = auditGate.body.data.entries.map((e) => e.action);
+      check('the audit records the cancellation', gateActions.includes('batch.cancelled'),
+        JSON.stringify([...new Set(gateActions)]));
+      check('the audit records the retry', gateActions.includes('batch.retried'),
+        JSON.stringify([...new Set(gateActions)]));
+    } finally {
+      openGate();
+      await gateApi.close().catch(() => {});
+      await gateQueue.drain(5000).catch(() => {});
+      await gateStore.flush().catch(() => {});
+      await rm(gateDir, { recursive: true, force: true });
+    }
+  }
+
   console.log(`${passed} passed, ${problems} failed  — API contract`);
 } finally {
   await api.close().catch(() => {});

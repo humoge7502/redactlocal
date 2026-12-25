@@ -336,6 +336,33 @@ try {
     let error = null;
     try { await owner.createBatch({ documentIds: [] }); } catch (err) { error = err; }
     check('an empty batch is refused', error && error.code === 'bad_request', error && error.code);
+
+    // A settled batch is the honest place to assert the refusal paths: the
+    // cancellation itself is proven in the API suite, against a queue deliberately
+    // held open. Here the point is that the client surfaces the refusal as a
+    // typed error instead of reporting success.
+    await owner.waitForJob(batch.jobs[0].id, { timeoutMs: 15000 }).catch(() => {});
+    error = null;
+    try { await owner.cancelBatch(batch.id); } catch (err) { error = err; }
+    check('a finished batch refuses cancellation', error && error.code === 'conflict',
+      error && error.code);
+
+    error = null;
+    try { await owner.retryBatch(batch.id, { terms: ['Acme'] }); } catch (err) { error = err; }
+    check('a clean batch refuses a retry', error && error.code === 'conflict', error && error.code);
+
+    const report = await owner.getBatchReport(batch.id);
+    check('a batch report is readable', typeof report.batch?.id === 'string'
+      && report.batch.id === batch.id, JSON.stringify(report.batch?.id));
+    check('the report carries one entry per document',
+      Array.isArray(report.documents) && report.documents.length === 1,
+      JSON.stringify(report.documents?.length));
+    // Report checks are `{id, status, detail}` — the id is the check's name.
+    check('the report carries per-check outcomes',
+      report.documents.every((d) => Array.isArray(d.checks)
+        && d.checks.some((c) => c.id === 'text-extraction')),
+      JSON.stringify(report.documents.map((d) => (Array.isArray(d.checks) ? d.checks.length : d.checks))));
+    check('the report never carries the literal', !JSON.stringify(report).includes('Acme'));
   }
 
   // ---- 10. Tenancy isolation --------------------------------------------

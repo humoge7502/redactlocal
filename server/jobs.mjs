@@ -231,6 +231,56 @@ export function createQueue({
     },
 
     /**
+     * Withdraw a job that has not started, marking it `refused`.
+     *
+     * Only a queued job can be cancelled. A running job is past the point where
+     * withdrawal is meaningful: it holds the workspace and half-written streams,
+     * and pretending it stopped would be a false statement about what happened to
+     * the document. A caller that needs to stop running work has the wall-clock
+     * deadline for that.
+     *
+     * The job stays in the store rather than being deleted, because a batch
+     * reports its children by id and a vanished id would silently shrink the
+     * batch instead of recording that the work was refused.
+     *
+     * @returns {Promise<{cancelled: boolean, reason?: string}>}
+     */
+    async cancel(id) {
+      const job = store.state.jobs[id];
+      if (!job) return { cancelled: false, reason: 'missing' };
+      if (job.status === JOB_STATUS.RUNNING) return { cancelled: false, reason: 'running' };
+      if (job.status !== JOB_STATUS.QUEUED) return { cancelled: false, reason: 'settled' };
+      // Drop it from the in-memory queue first, so pump() cannot pick it up
+      // between the status write and the payload delete.
+      const at = pending.indexOf(id);
+      if (at !== -1) pending.splice(at, 1);
+      const applied = await settle(id, {
+        status: JOB_STATUS.REFUSED,
+        report: null,
+        result: null,
+        error: {
+          code: 'cancelled',
+          message: 'This job was cancelled before it started; no output was produced.',
+        },
+      });
+      payloads.delete(id);
+      return applied ? { cancelled: true } : { cancelled: false, reason: 'settled' };
+    },
+
+    /**
+     * Enqueue a fresh job with the same input as a settled one.
+     *
+     * The original payload is long gone by design — selections are never written
+     * to disk — so a retry cannot reuse it. The caller supplies the payload it
+     * still holds and names the job being retried, which keeps the retry
+     * auditable without persisting a selection anywhere.
+     */
+    async requeue(record, payload, { retriedFrom }) {
+      const job = await this.enqueue({ ...record, retriedFrom }, payload);
+      return job;
+    },
+
+    /**
      * Requeue anything mid-flight when the process stopped. Call once at
      * startup, before the listener accepts traffic.
      */

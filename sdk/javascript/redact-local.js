@@ -434,6 +434,34 @@ export class RedactLocalClient {
     return this._data('GET', `/v1/batches/${encodeURIComponent(batchId)}`);
   }
 
+  /**
+   * Withdraw the batch's jobs that have not started.
+   *
+   * Partial by design: a running redaction cannot be stopped, so the response
+   * reports `cancelled`, `running` and `alreadySettled` counts rather than
+   * claiming the whole batch stopped.
+   */
+  async cancelBatch(batchId) {
+    return this._data('POST', `/v1/batches/${encodeURIComponent(batchId)}/cancel`);
+  }
+
+  /**
+   * Re-enqueue the batch's failed and cancelled jobs.
+   *
+   * The selection must be restated: it is never persisted, so the original is
+   * gone once a job settles.
+   */
+  async retryBatch(batchId, { terms, patterns, rects, caseSensitive, pdfjs }) {
+    return this._data('POST', `/v1/batches/${encodeURIComponent(batchId)}/retry`, {
+      body: { terms, patterns, rects, caseSensitive, pdfjs },
+    });
+  }
+
+  /** Per-batch manifest: statuses, verdicts and check outcomes. No content. */
+  async getBatchReport(batchId) {
+    return this._data('GET', `/v1/batches/${encodeURIComponent(batchId)}/report`);
+  }
+
   // ---- account -----------------------------------------------------------
 
   async metrics() {

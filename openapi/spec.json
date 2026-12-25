@@ -1041,6 +1041,109 @@
         "operationId": "getBatch"
       }
     },
+    "/v1/batches/{batchId}/cancel": {
+      "post": {
+        "tags": [
+          "batches"
+        ],
+        "summary": "Withdraw the jobs in a batch that have not started",
+        "description": "Cancellation is deliberately partial. Only a job still `queued` can be withdrawn, because a running redaction holds the workspace and half-rewritten content streams, and reporting it as stopped would be a false statement about what happened to that document. The response reports `cancelled`, `running` and `alreadySettled` counts rather than claiming the batch stopped. A cancelled job is recorded as `refused` with error code `cancelled` and produces no output bytes; it is never deleted, so the batch keeps accounting for every document it was given. A batch in which nothing could be withdrawn is a 409 naming whether the jobs are running or finished. Audit action: `batch.cancelled`.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/BatchId"
+          }
+        ],
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/Envelope"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "operationId": "cancelBatch"
+      }
+    },
+    "/v1/batches/{batchId}/retry": {
+      "post": {
+        "tags": [
+          "batches"
+        ],
+        "summary": "Re-enqueue a batch's failed and cancelled jobs",
+        "description": "Retries every job in the batch whose status is `failed` or `refused`, and leaves succeeded jobs alone. The selection must be supplied again in the request body: a selection is the answer key for the document it unlocks and is therefore never written to disk, so by the time a job has settled the original payload is gone. Retrying with a guessed or empty selection would redact the wrong thing and report it clean, so the caller restates it. The same all-or-nothing contract as creation applies — every document is resolved for the tenant and the whole quota is checked before the first job is enqueued — and each new job records `retriedFrom` naming the job it replaces. A batch with nothing to retry is a 409. Audit action: `batch.retried`.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/BatchId"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Selection"
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "$ref": "#/components/responses/Envelope"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "operationId": "retryBatch"
+      }
+    },
+    "/v1/batches/{batchId}/report": {
+      "get": {
+        "tags": [
+          "batches"
+        ],
+        "summary": "Read a per-batch report manifest",
+        "description": "One JSON manifest describing every job in the batch: status, verification verdict, per-check outcomes, counts, and the id of the output document where one was produced. Intended to be attached to a hand-off or a compliance record. It is a single document rather than an archive — compressing per-document reports into a container would mean adding a zip writer beside confidential bytes for no audit value this manifest does not already carry. It never contains a selection, a matched value or any document content.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/BatchId"
+          }
+        ],
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/Envelope"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "operationId": "getBatchReport"
+      }
+    },
     "/v1/audit": {
       "get": {
         "tags": [

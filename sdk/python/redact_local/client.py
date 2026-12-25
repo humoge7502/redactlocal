@@ -523,6 +523,63 @@ class RedactLocalClient:
     def get_batch(self, batch_id: str) -> Dict[str, Any]:
         return self._data("GET", "/v1/batches/" + urllib.parse.quote(batch_id, safe=""))
 
+    def cancel_batch(self, batch_id: str) -> Dict[str, Any]:
+        """Withdraw the batch's jobs that have not started.
+
+        Partial by design: a running redaction cannot be stopped, so the
+        response reports ``cancelled``, ``running`` and ``alreadySettled``
+        counts rather than claiming the whole batch was withdrawn.
+        """
+        return self._data(
+            "POST", "/v1/batches/" + urllib.parse.quote(batch_id, safe="") + "/cancel"
+        )
+
+    def retry_batch(
+        self,
+        batch_id: str,
+        *,
+        terms: Optional[Iterable[str]] = None,
+        patterns: Optional[Iterable[str]] = None,
+        rects: Optional[Iterable[Dict[str, Any]]] = None,
+        case_sensitive: Optional[bool] = None,
+        pdfjs: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        """Re-enqueue the batch's failed and cancelled jobs.
+
+        The selection must be restated. A selection is the answer key for the
+        document it unlocks and is never written to disk, so by the time a job
+        has settled the original is gone; retrying with a guessed or empty
+        selection would redact the wrong thing and report it clean. Omitting
+        every selector is refused by the server rather than treated as "redo
+        the last request".
+        """
+        payload: Dict[str, Any] = {}
+        if terms is not None:
+            payload["terms"] = list(terms)
+        if patterns is not None:
+            payload["patterns"] = list(patterns)
+        if rects is not None:
+            payload["rects"] = list(rects)
+        if case_sensitive is not None:
+            payload["caseSensitive"] = case_sensitive
+        if pdfjs is not None:
+            payload["pdfjs"] = pdfjs
+        return self._data(
+            "POST",
+            "/v1/batches/" + urllib.parse.quote(batch_id, safe="") + "/retry",
+            body=payload,
+        )
+
+    def get_batch_report(self, batch_id: str) -> Dict[str, Any]:
+        """Fetch the per-batch manifest: statuses, verdicts and check outcomes.
+
+        One entry per job. It carries ids, statuses, the named checks and
+        content hashes, never a matched value or any document content.
+        """
+        return self._data(
+            "GET", "/v1/batches/" + urllib.parse.quote(batch_id, safe="") + "/report"
+        )
+
     # ---- account -----------------------------------------------------------
 
     def metrics(self) -> Dict[str, Any]:

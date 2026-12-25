@@ -125,7 +125,32 @@ landed in the API instead, and the OCR adapter does not exist at all.
       drift from them. Size is capped by `entitlements.batchMaxFiles`, the same
       number `GET /v1/capabilities` was already advertising — before this route
       existed that number described nothing.
-- [ ] Batch cancel and retry; a per-batch report bundle.
+- [x] Batch cancel and retry, plus a per-batch report bundle.
+      `POST /v1/batches/:id/cancel` withdraws every job still in `queued` and
+      leaves running jobs alone — reporting a running redaction as stopped would
+      be a false statement about that document — so the response carries
+      `cancelled`, `running` and `alreadySettled` counts, and a batch where
+      nothing could be withdrawn is a 409 that says whether the jobs are running
+      or finished. A withdrawn job becomes `refused` with error code `cancelled`
+      and is never deleted, so the batch keeps accounting for every document it
+      was given. `POST /v1/batches/:id/retry` re-enqueues every failed or refused
+      job and **supersedes** the originals: appending would leave a failed
+      attempt in `jobIds` and pin the derived batch status at `partial` forever,
+      and a second retry would re-enqueue work already in flight. Superseded ids
+      move to `supersededJobIds` and each replacement records `retriedFrom`. The
+      selection must be restated, because selections are never persisted — a
+      retry cannot reuse the original payload by construction. Both routes keep
+      the creation-time all-or-nothing rule: every document is resolved and the
+      whole quota checked before the first job is enqueued. A cancelled batch
+      derives the status `cancelled`, a jobless batch `empty`; both are distinct
+      from `partial`, which would describe work that never ran as work that went
+      wrong. `GET /v1/batches/:id/report` returns one JSON manifest — ids,
+      statuses, verdicts, per-check outcomes and counts — deliberately not an
+      archive: a zip writer would be a dependency sitting beside confidential
+      bytes for no audit value the manifest does not already carry. It never
+      contains a selection, a matched value or document content. Covered by the
+      batch cancel/retry/report block of `test/api.test.mjs` (gated queue, so the
+      partial cancellation is observable) and by both SDK suites.
 - [x] Reviewer assignment, a review queue, reviewer comments and bulk
       decisions — `POST /v1/reviews/:id/assign` (unassign by sending `null`;
       assignees must be a live key in the same organisation), `GET /v1/reviews`

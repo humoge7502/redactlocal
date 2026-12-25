@@ -384,6 +384,49 @@ def main() -> int:
         check("an empty batch is refused", err is not None and err.code == "bad_request",
               err.code if err else "")
 
+        # A settled batch is the honest place to assert the refusal paths: the
+        # cancellation itself is proven in the API suite, against a queue
+        # deliberately held open. Here the point is that the client surfaces the
+        # refusal as a typed error rather than reporting success.
+        try:
+            owner.wait_for_job(batch["jobs"][0]["id"], max_wait=15)
+        except RedactLocalError:
+            pass
+
+        err = None
+        try:
+            owner.cancel_batch(batch["id"])
+        except RedactLocalError as exc:
+            err = exc
+        check("a finished batch refuses cancellation",
+              err is not None and err.code == "conflict", err.code if err else "")
+
+        err = None
+        try:
+            owner.retry_batch(batch["id"], terms=["Acme"])
+        except RedactLocalError as exc:
+            err = exc
+        check("a clean batch refuses a retry",
+              err is not None and err.code == "conflict", err.code if err else "")
+
+        report = owner.get_batch_report(batch["id"])
+        check("a batch report is readable",
+              isinstance(report.get("batch"), dict) and report["batch"].get("id") == batch["id"],
+              json.dumps(report.get("batch", {}).get("id")))
+        docs = report.get("documents")
+        check("the report carries one entry per document",
+              isinstance(docs, list) and len(docs) == 1,
+              json.dumps(len(docs) if isinstance(docs, list) else docs))
+        # Report checks are {id, status, detail}; the id is the check's name.
+        check("the report carries per-check outcomes",
+              isinstance(docs, list) and all(
+                  isinstance(d.get("checks"), list)
+                  and any(c.get("id") == "text-extraction" for c in d["checks"])
+                  for d in docs),
+              json.dumps([len(d.get("checks") or []) for d in docs] if isinstance(docs, list) else docs))
+        check("the report never carries the literal",
+              "Acme" not in json.dumps(report))
+
         # ---- 10. Tenancy isolation -------------------------------------
         # A second tenant cannot self-register on this deployment, so the test
         # proves cross-tenant hiding with an invalid key (401) and a document
