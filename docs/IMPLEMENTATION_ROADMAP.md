@@ -288,9 +288,13 @@ landed in the API instead, and the OCR adapter does not exist at all.
 - [x] CI workflow: `.github/workflows/ci.yml`. `npm ci` plus the full `npm test`
       on Node 22 and 26 (Linux) and 26 (Windows), a container build, a `/healthz`
       probe against the running container, and the whole suite re-run inside the
-      image. Every command was executed locally and passes; the workflow itself
-      has never run on GitHub because nothing in this repository has been pushed.
-- [ ] First real CI run on a pushed commit.
+      image. The in-image suite needs an interpreter because `npm test` ends with
+      the Python SDK tests, so the `Dockerfile` installs `python3`; without that
+      the container job exited 127 on every push.
+- [x] First real CI run on a pushed commit. Run 51775363904 on `5fe6648`:
+      all four jobs — node 22, node 26, node 26 on Windows and the container
+      build + in-image suite — completed with `success`. Earlier pushes failed
+      only the container job, which is what the `python3` line above fixed.
 - [ ] Release and rollback instructions.
 - [ ] Compliance-readiness, commercial-readiness and acquisition-readiness docs.
 - [ ] Final requirements matrix (`| Requirement | Status | Evidence | Remaining work |`).

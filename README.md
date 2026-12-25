@@ -30,7 +30,7 @@ The image installs devDependencies deliberately: verification check 13 (independ
 
 ## Continuous integration
 
-`.github/workflows/ci.yml` runs `npm ci` then the full `npm test` on Node 22 and 26 on Linux and Node 26 on Windows, builds the image, asserts `/healthz` answers, and re-runs the entire suite inside the image so a green host run cannot hide a broken container. It has not yet executed on GitHub: nothing in this repository has been pushed.
+`.github/workflows/ci.yml` runs `npm ci` then the full `npm test` on Node 22 and 26 on Linux and Node 26 on Windows, builds the image, asserts `/healthz` answers, and re-runs the entire suite inside the image so a green host run cannot hide a broken container. The image installs `python3` because that in-image suite ends with the Python SDK tests; without it the container job exits 127.
 
 ## How it works
 
