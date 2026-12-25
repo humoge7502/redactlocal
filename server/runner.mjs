@@ -51,13 +51,22 @@ export function rectsByPage(specs) {
 /**
  * Run one redaction.
  *
+ * `control` is the queue's cancellation handle: `shouldAbort()` returns true
+ * once the job's deadline has passed, and is consulted by the engine at each
+ * page boundary. A cancelled run throws, so no output bytes are produced and no
+ * partial document can be mistaken for a finished one.
+ *
  * @param {Uint8Array} inputBytes
  * @param {{terms?:string[], patterns?:RegExp[], rects?:Array, caseSensitive?:boolean, pdfjs?:boolean}} spec
+ * @param {{now?:() => string, control?:{shouldAbort?:() => boolean}}} options
  */
-export async function runRedaction(inputBytes, spec, { now = () => new Date().toISOString() } = {}) {
+export async function runRedaction(inputBytes, spec, { now = () => new Date().toISOString(), control = null } = {}) {
   const terms = Array.isArray(spec.terms) ? spec.terms.filter((t) => typeof t === 'string' && t) : [];
   const patterns = Array.isArray(spec.patterns) ? spec.patterns : [];
   const rects = Array.isArray(spec.rects) ? spec.rects : [];
+  const shouldAbort = control && typeof control.shouldAbort === 'function'
+    ? control.shouldAbort
+    : null;
 
   const outcome = await redactDocument(inputBytes, {
     terms,
@@ -68,6 +77,7 @@ export async function runRedaction(inputBytes, spec, { now = () => new Date().to
     timestamp: now(),
     sourceDocumentId: await documentIdentifier(inputBytes),
     scopeLimitations: scopeLimitationsFor(terms, patterns),
+    shouldAbort,
   });
 
   const problems = validateReport(outcome.report);

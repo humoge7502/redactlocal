@@ -91,9 +91,18 @@ rather than implying the check ran.
     implemented.
 21. **No key rotation operation.** A key can be revoked (`DELETE /v1/keys/:id`)
     but not rotated in place; rotation is revoke-and-mint.
-22. **Rate limiting is per key, in memory, fixed window** (600 requests/minute).
-    There is no per-IP limit and no shared counter, so a multi-process deployment
-    would enforce it per process. No per-job timeout is enforced.
+22. **Rate limiting is in memory, fixed window** — 600 requests/minute per key
+    and 1800 per client address, overridable with
+    `REDACTLOCAL_RATE_PER_KEY` / `REDACTLOCAL_RATE_PER_ADDRESS`. The address
+    bucket reads `X-Forwarded-For` only when `REDACTLOCAL_TRUST_PROXY=1`, so a
+    forged header cannot pick its own bucket by default. There is no shared
+    counter: each process enforces its own windows, so a multi-process
+    deployment is limited per process rather than in aggregate.
+    A per-job wall-clock timeout **is** enforced (`REDACTLOCAL_JOB_TIMEOUT_MS`,
+    default 15 minutes; `0` disables it) and advertised by
+    `GET /v1/capabilities` as `jobTimeoutMs`. Cancellation is cooperative at
+    page boundaries, with a timer backstop that frees the queue slot; a job
+    cancelled at its deadline reports `job_timeout` and produces no output.
 23. **The API serves plaintext HTTP.** TLS is expected to terminate in front of
     it; the process implements none and binds loopback by default.
 24. **Redaction selections never reach disk.** Job payloads live in memory for the

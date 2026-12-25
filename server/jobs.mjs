@@ -23,7 +23,32 @@ function jobId() {
   return `job_${randomBytes(12).toString('base64url')}`;
 }
 
-export function createQueue({ store, runner, concurrency = 1, now = () => new Date().toISOString() }) {
+const TIMEOUT = Symbol('job-timeout');
+
+export function createQueue({
+  store,
+  runner,
+  concurrency = 1,
+  // Wall-clock ceiling for one job, in milliseconds. Zero or a non-number
+  // disables it.
+  //
+  // This is a liveness bound, not a safety limit. The queue is serial by
+  // default, so a job that never returns does not merely fail itself — it holds
+  // the only concurrency slot and every later request waits behind it forever.
+  // Bounding the job is the only thing that bounds the queue.
+  //
+  // Two mechanisms, because either alone is insufficient:
+  //   1. Cooperative: the runner is handed `control.shouldAbort`, which the
+  //      engine checks at each page boundary and honors by throwing. This is
+  //      the only path that actually stops CPU work.
+  //   2. Backstop: a timer that settles the record and frees the slot even if
+  //      the runner never reaches a cancellation point (one enormous page).
+  //      The abandoned work keeps running; the terminal-state guard in
+  //      settle() makes whatever it eventually produces a no-op, so a timed-out
+  //      job can never be retroactively rewritten as successful.
+  jobTimeoutMs = 0,
+  now = () => new Date().toISOString(),
+}) {
   const pending = [];
   // Per-job inputs that must never reach disk. Redaction terms are the answer
   // key for the document being sanitised: persisting them would put a
@@ -52,61 +77,131 @@ export function createQueue({ store, runner, concurrency = 1, now = () => new Da
         j.startedAt = now();
         j.updatedAt = j.startedAt;
         return true;
-      }).then(() => execute(id)).catch(() => { running--; });
+      })
+        // execute() owns the slot from here and releases it in its own finally,
+        // so this catch must not also decrement — doing both would drive
+        // `running` negative and inflate the effective concurrency.
+        .then(() => execute(id))
+        .catch(() => {});
     }
+  }
+
+  const TERMINAL = new Set([JOB_STATUS.SUCCEEDED, JOB_STATUS.FAILED, JOB_STATUS.REFUSED]);
+
+  /**
+   * Apply a terminal transition, refusing to overwrite a job that already has
+   * one.
+   *
+   * This guard is what makes the timeout safe. When the deadline fires, the
+   * timer settles the record while the abandoned runner is still executing.
+   * If that runner later returns — especially with success — its write must not
+   * resurrect a status the caller was already told about, and it must not be
+   * able to replace a timeout with a "succeeded" record.
+   *
+   * @returns {Promise<boolean>} whether this call performed the transition
+   */
+  function settle(id, patch) {
+    return store.mutate((state) => {
+      const j = state.jobs[id];
+      if (!j || TERMINAL.has(j.status)) return false;
+      Object.assign(j, patch);
+      j.finishedAt = now();
+      j.updatedAt = j.finishedAt;
+      return true;
+    });
   }
 
   async function execute(id) {
     const job = store.state.jobs[id];
     const payload = payloads.get(id);
+
+    let aborted = false;
+    const control = {
+      shouldAbort: () => aborted,
+      reason: null,
+    };
+
+    const limitMs = Number.isFinite(jobTimeoutMs) && jobTimeoutMs > 0 ? jobTimeoutMs : 0;
+
+    let released = false;
+    /**
+     * Return the concurrency slot. Idempotent: the normal path, the deadline
+     * and the restart path can all reach it, and exactly one decrement must
+     * happen.
+     */
+    function release() {
+      if (released) return;
+      released = true;
+      if (timer) clearTimeout(timer);
+      payloads.delete(id);
+      running--;
+      pump();
+    }
+
+    // Backstop for a runner that never reaches a cancellation point (a single
+    // enormous page). It settles the record and frees the slot; the abandoned
+    // work keeps running and its eventual write is a no-op via settle().
+    //
+    // Freeing the slot while CPU work continues means `running` under-counts for
+    // the remainder of that work, so the queue may briefly exceed its nominal
+    // concurrency. That is the deliberate trade: an over-subscribed process
+    // recovers, whereas a queue whose only slot is held forever by a runaway job
+    // never serves another request.
+    const timer = limitMs > 0
+      ? setTimeout(() => {
+        aborted = true;
+        control.reason = 'timeout';
+        const seconds = Math.round(limitMs / 1000);
+        settle(id, {
+          status: JOB_STATUS.FAILED,
+          report: null,
+          result: null,
+          timedOut: true,
+          error: {
+            code: 'job_timeout',
+            message: `The job exceeded its ${seconds}s time limit and was cancelled; no output was produced.`,
+          },
+        }).then(release, release);
+      }, limitMs)
+      : null;
+    if (timer && typeof timer.unref === 'function') timer.unref();
+
     try {
       if (payload === undefined) {
         // Survived a restart. The input document is still on disk, but the
         // selection — which terms, which regions — was never persisted and is
         // gone. Guessing would redact the wrong thing and call it clean.
-        await store.mutate((state) => {
-          const j = state.jobs[id];
-          if (!j) return false;
-          j.status = JOB_STATUS.FAILED;
-          j.error = {
+        await settle(id, {
+          status: JOB_STATUS.FAILED,
+          error: {
             code: 'spec_lost',
             message: 'The process restarted before this job ran; its redaction selection was never written to disk. Resubmit the request.',
-          };
-          j.finishedAt = now();
-          j.updatedAt = j.finishedAt;
-          return true;
+          },
         });
         return;
       }
-      const outcome = await runner(job, payload);
+      const outcome = await runner(job, payload, control);
+      // A cancelled job has already been settled. Registering its artefacts now
+      // would create a derived document for a redaction the caller was told
+      // produced nothing.
+      if (aborted) return;
       if (outcome.status === JOB_STATUS.SUCCEEDED && onComplete) {
         await onComplete(job, outcome);
       }
-      await store.mutate((state) => {
-        const j = state.jobs[id];
-        if (!j) return false;
-        j.status = outcome.status;
-        j.report = outcome.report ?? null;
-        j.result = outcome.result ?? null;
-        j.error = outcome.error ?? null;
-        j.finishedAt = now();
-        j.updatedAt = j.finishedAt;
-        return true;
+      await settle(id, {
+        status: outcome.status,
+        report: outcome.report ?? null,
+        result: outcome.result ?? null,
+        error: outcome.error ?? null,
       });
     } catch (err) {
-      await store.mutate((state) => {
-        const j = state.jobs[id];
-        if (!j) return false;
-        j.status = JOB_STATUS.FAILED;
-        j.error = { code: err.code || 'internal', message: err.message };
-        j.finishedAt = now();
-        j.updatedAt = j.finishedAt;
-        return true;
+      if (aborted) return;
+      await settle(id, {
+        status: JOB_STATUS.FAILED,
+        error: { code: err.code || 'internal', message: err.message },
       });
     } finally {
-      payloads.delete(id);
-      running--;
-      pump();
+      release();
     }
   }
 

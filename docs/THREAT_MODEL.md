@@ -139,9 +139,18 @@ Upload size is checked **per chunk while reading** and the socket is destroyed o
 overshoot, so a caller cannot size an allocation by declaring a large body. The
 entitlement's input ceiling is clamped to the engine's hard limit. Decompression
 is bounded and the queue's concurrency is capped by configuration.
-**Not implemented, and not claimed:** per-job timeouts and per-IP rate limiting.
-Rate limiting is per API key only (fixed 600-request window per minute, in
-memory, so it does not coordinate across processes).
+A per-job wall-clock ceiling is enforced: the engine polls a cancellation
+predicate at each page boundary, and a timer backstop settles the job and frees
+the concurrency slot even if a single page never yields
+(`REDACTLOCAL_JOB_TIMEOUT_MS`, default 15 minutes, `0` disables). A cancelled job
+fails with `job_timeout`, produces no output bytes, and its record cannot later
+be overwritten by the abandoned work. Rate limiting is applied per API key and
+per client address (fixed window per minute, in memory).
+**Not implemented, and not claimed:** a rate-limit counter shared across
+processes, so a multi-process deployment limits per process rather than in
+aggregate; and `X-Forwarded-For` is honoured only when the operator sets
+`REDACTLOCAL_TRUST_PROXY=1`, because believing it unconditionally would let a
+caller choose its own bucket.
 
 ### T11 — Errors/logs leaking content
 Error responses carry a fixed code and a server-composed message. An exception

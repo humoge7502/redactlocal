@@ -57,6 +57,9 @@ const queue = createQueue({
 const billing = createBilling({});
 let api = createApi({
   store, queue, entitlements: ent, pricing: loadPricing(), billing, allowRegistration: true,
+  // A recognisable value, so the capabilities assertion proves the option is
+  // wired through rather than coincidentally matching a default.
+  jobTimeoutMs: 90_000,
 });
 let address = await api.listen(0, '127.0.0.1');
 let base = `http://127.0.0.1:${address.port}`;
@@ -313,6 +316,10 @@ try {
     check('capabilities are readable', r.status === 200, `${r.status}`);
     check('OCR is not claimed as available', r.body.data.ocrProvider === false);
     check('the verification check count is fourteen', r.body.data.verificationChecks === 14);
+    // The ceiling is enforced by the queue, but a client that cannot see it
+    // cannot tell a slow job from a wedged one.
+    check('capabilities advertises the job timeout', r.body.data.jobTimeoutMs === 90_000,
+      `${r.body.data.jobTimeoutMs}`);
   }
 
   // ---- 14. Billing refuses everything without an adapter.

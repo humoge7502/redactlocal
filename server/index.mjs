@@ -16,6 +16,11 @@
 //   REDACTLOCAL_RATE_PER_KEY      requests/minute per API key (default 600)
 //   REDACTLOCAL_RATE_PER_ADDRESS  requests/minute per client address (default 1800)
 //   REDACTLOCAL_RETENTION_INTERVAL_MS  retention sweep cadence (default hourly)
+//   REDACTLOCAL_JOB_TIMEOUT_MS  per-job wall-clock ceiling (default 900000, 15min)
+//                          0 disables it. Bounding the job is the only thing
+//                          that bounds a serial queue: one job that never
+//                          returns holds the only slot and every later request
+//                          waits behind it.
 //
 // The default bind address is loopback on purpose. Binding 0.0.0.0 by default
 // would put an unauthenticated bootstrap endpoint on the network the moment
@@ -51,6 +56,10 @@ const RATE_PER_KEY = Number(process.env.REDACTLOCAL_RATE_PER_KEY ?? 600);
 const RATE_PER_ADDRESS = Number(process.env.REDACTLOCAL_RATE_PER_ADDRESS ?? 1800);
 // 0 disables the periodic sweep; the startup sweep still runs.
 const RETENTION_INTERVAL_MS = Number(process.env.REDACTLOCAL_RETENTION_INTERVAL_MS ?? 60 * 60 * 1000);
+// Wall-clock ceiling for one redaction. 0 disables it, which is only sensible
+// for a deployment that has another way to bound a runaway job. A serial queue
+// with no job timeout can be wedged permanently by a single document.
+const JOB_TIMEOUT_MS = Number(process.env.REDACTLOCAL_JOB_TIMEOUT_MS ?? 15 * 60 * 1000);
 
 if (!Number.isInteger(PORT) || PORT < 1 || PORT > 65535) {
   process.stderr.write(
@@ -72,9 +81,9 @@ if (!Number.isInteger(CONCURRENCY) || CONCURRENCY < 1 || CONCURRENCY > 32) {
  * how. Keeping them apart is also what lets the queue hold the redaction terms
  * in memory only — the persisted job record never contains a selection.
  */
-function jobRunner(job, payload) {
+function jobRunner(job, payload, control) {
   if (job.kind === 'redaction') {
-    return runRedaction(payload.bytes, payload.selection);
+    return runRedaction(payload.bytes, payload.selection, { control });
   }
   throw new Error(`unknown job kind ${JSON.stringify(job.kind)}`);
 }
@@ -82,7 +91,12 @@ function jobRunner(job, payload) {
 const pricing = loadPricing();
 const entitlements = entitlementsFor(EDITION);
 const store = await new JsonStore(DATA_DIR).init();
-const queue = createQueue({ store, runner: jobRunner, concurrency: CONCURRENCY });
+const queue = createQueue({
+  store,
+  runner: jobRunner,
+  concurrency: CONCURRENCY,
+  jobTimeoutMs: JOB_TIMEOUT_MS,
+});
 
 // Any job left mid-flight by a previous process has no selection to resume
 // from, so it is requeued and then fails honestly rather than silently

@@ -248,7 +248,22 @@ export async function redactDocument(bytes, opts = {}) {
   let matchCount = 0;
   const imageRecords = [];
 
+  // Cooperative cancellation. A caller that must bound wall-clock time (the job
+  // queue applies a per-job deadline) passes a predicate and expects it to be
+  // honoured; the page boundary is the only point where honouring it is safe,
+  // because abandoning the loop mid-page would leave a content stream half
+  // rewritten. Throwing here means no output bytes are ever produced, which is
+  // the correct outcome: an interrupted redaction has not been verified.
+  const shouldAbort = typeof opts.shouldAbort === 'function' ? opts.shouldAbort : null;
+
   for (let pageIndex = 0; pageIndex < pages.length; pageIndex++) {
+    if (shouldAbort && shouldAbort()) {
+      const err = new Error(`Redaction was cancelled after ${pageIndex} of ${pages.length} page(s)`);
+      err.code = 'ABORTED';
+      err.pagesCompleted = pageIndex;
+      err.pagesTotal = pages.length;
+      throw err;
+    }
     const page = pages[pageIndex];
     const pageRects = Array.isArray(opts.rectsByPage?.[pageIndex])
       ? opts.rectsByPage[pageIndex]

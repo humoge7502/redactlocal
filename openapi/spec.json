@@ -1137,7 +1137,7 @@
           "billing"
         ],
         "summary": "Read this edition's entitlements",
-        "description": "`ocrProvider` is `false` because none ships: the OCR-layer and image-region checks report `INCOMPLETE` on this build. `verificationChecks` is derived from the verifier s own export (14 governing checks). `retentionDays` is the window after which documents and finished jobs expire (0 disables retention enforcement for that edition).",
+        "description": "`ocrProvider` is `false` because none ships: the OCR-layer and image-region checks report `INCOMPLETE` on this build. `verificationChecks` is derived from the verifier's own export (14 governing checks). `retentionDays` is the window after which documents and finished jobs expire (0 disables retention enforcement for that edition). `jobTimeoutMs` is the wall-clock ceiling for one redaction in milliseconds: a job that exceeds it is cancelled, fails with the `job_timeout` error code, and produces no output bytes (0 means the deployment runs without a bound).",
         "responses": {
           "200": {
             "$ref": "#/components/responses/Envelope"

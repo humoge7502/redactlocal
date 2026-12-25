@@ -290,6 +290,12 @@ export function createApi({
   // so X-Forwarded-For may be believed. Default false: honouring the header
   // unconditionally would let any caller forge an address and dodge the limit.
   trustedProxy = false,
+  // Wall-clock ceiling applied to one redaction, in milliseconds; 0 means no
+  // deadline. The queue enforces it, but the API is what advertises it: a
+  // client that cannot see the ceiling cannot tell "still working" from
+  // "silently stuck", and cannot size a retry sensibly. Reported by
+  // GET /v1/capabilities next to the other operational limits.
+  jobTimeoutMs = 0,
   // Test seams. Finite values override the module defaults.
   rateLimits = {},
 }) {
@@ -1579,6 +1585,10 @@ export function createApi({
         // Days documents and finished jobs are kept before expiration.
         // 0 means retention enforcement is disabled for this edition.
         retentionDays: entitlements.retentionDays,
+        // Milliseconds a single redaction may run before the queue cancels it.
+        // 0 means the deployment runs without a deadline. Published so a client
+        // can distinguish a slow job from a wedged one.
+        jobTimeoutMs: Number.isFinite(jobTimeoutMs) && jobTimeoutMs > 0 ? jobTimeoutMs : 0,
         engineVersion: version.engine,
         policyVersion: version.policy,
       }),

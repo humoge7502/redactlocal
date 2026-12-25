@@ -167,7 +167,20 @@ landed in the API instead, and the OCR adapter does not exist at all.
       leak. Exceeding either ceiling returns 429 `rate_limited` with
       `retry-after`. Covered by the per-address rate-limiting block of
       `test/api.test.mjs`. The counters are in-process.
-- [ ] Per-job timeouts.
+- [x] Per-job timeouts — `createQueue({ jobTimeoutMs })` in `server/jobs.mjs`,
+      set from `REDACTLOCAL_JOB_TIMEOUT_MS` (default 15 minutes; `0` disables)
+      and advertised by `GET /v1/capabilities` as `jobTimeoutMs`, so a client
+      can tell a slow job from a wedged one. Two mechanisms, because either
+      alone is insufficient: the runner is handed a `shouldAbort` predicate the
+      engine checks at each page boundary and honours by throwing (the only path
+      that actually stops CPU work), plus a timer backstop that settles the
+      record and frees the concurrency slot even if a single page never yields.
+      A terminal-state guard in `settle()` makes the abandoned work's eventual
+      write a no-op, so a timed-out job can never be retroactively rewritten as
+      succeeded and no derived artefact is registered for it; the slot release
+      is idempotent. The failure is `job_timeout` and produces no output bytes.
+      Covered by `test/queue-timeout.test.mjs` — the first suite over the queue,
+      so a deadline that silently never fired would previously have passed CI.
 - [ ] Shared rate-limit counter — required before running more than one API
       process behind a load balancer, since each process currently keeps its
       own windows.
