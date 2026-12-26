@@ -107,11 +107,14 @@ weaker than its own checks.
 `app.js` contains no `fetch`, `XMLHttpRequest`, `WebSocket` or `sendBeacon`, and
 loads no third-party scripts or fonts. The privacy claim is checkable by reading
 the file.
-**Residual, stated plainly:** the page carries **no Content-Security-Policy meta
-tag**, so "the page cannot make a request" is a property of the code as written
-rather than a policy the browser enforces. A mechanism that injected a request
-would not be blocked by CSP. Adding the header is tracked work; until it lands,
-this document does not claim CSP protection.
+**Implemented, with residuals stated plainly:** the page carries a
+Content-Security-Policy meta tag (`default-src 'none'`, `script-src 'self'`
+with no `unsafe-inline`/`unsafe-eval`, `connect-src 'none'`, `object-src
+'none'`), pinned by `test/csp.test.mjs`, so the browser — not just the code
+as written — blocks request injection. Two residuals remain: `style-src`
+keeps a deliberate `'unsafe-inline'` concession for the inline stylesheet,
+and `frame-ancestors` is ignored in meta delivery, so framing protection
+still requires a response header from whatever serves the page.
 
 ### T8 — Local device compromise / extensions
 Out of scope to defend, in scope to disclose: browser-side processing does not
