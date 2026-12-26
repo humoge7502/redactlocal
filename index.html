@@ -2,6 +2,13 @@
 <html lang="en">
 <head>
 <meta charset="utf-8" />
+<!-- Browser-enforced version of this page's privacy claim: no network
+     requests, same-origin scripts only, no inline script or eval. Pinned
+     by test/csp.test.mjs. style-src keeps a deliberate 'unsafe-inline'
+     concession for the inline stylesheet below; frame-ancestors is NOT
+     set here because browsers ignore it in meta delivery — framing
+     protection requires a response header from whatever serves the page. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'self'; form-action 'none'; worker-src 'none'" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>RedactLocal — true PDF redaction, entirely in your browser</title>
 <meta name="description" content="Redact PDFs without uploading them. Text is deleted from the file, not covered with a black box. No server, no account, no upload." />

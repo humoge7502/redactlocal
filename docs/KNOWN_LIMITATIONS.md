@@ -63,9 +63,18 @@ rather than implying the check ran.
 13. **Browser-side processing does not defend against a compromised device,
     malicious extension or local malware.** Out of scope to defend, in scope to
     disclose.
-14. **The page ships without a Content-Security-Policy meta tag.** `app.js` makes
-    no network requests and loads no third-party assets, but that is a property
-    of the code as written, not a policy the browser enforces.
+14. **The browser page's CSP is delivered by meta tag, with two residuals.**
+    `index.html` now ships a Content-Security-Policy meta tag —
+    `default-src 'none'`, `script-src 'self'` with no `unsafe-inline` or
+    `unsafe-eval`, `connect-src 'none'` — so "the page makes no network
+    request" is enforced by the browser, not merely true of the code as
+    written; `test/csp.test.mjs` pins the policy against drift. Residuals:
+    `style-src` keeps a deliberate `'unsafe-inline'` concession for the
+    page's inline stylesheet (and one inline style attribute `app.js`
+    emits), and `frame-ancestors` cannot be delivered by meta at all —
+    browsers ignore it there — so clickjacking protection requires a real
+    `Content-Security-Policy` response header from whatever serves the
+    page, which this static page does not control.
 15. **Documents are processed in memory**, bounded by the fixed limits above.
 
 ## Enterprise API
